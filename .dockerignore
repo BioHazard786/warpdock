@@ -1,0 +1,11 @@
+.git
+**/.env
+**/.env.*
+**/node_modules
+**/.output
+**/.tanstack
+**/.nitro
+**/dist
+**/data
+**/*.db
+**/*.db-*

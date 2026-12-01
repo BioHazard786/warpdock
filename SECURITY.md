@@ -1,0 +1,60 @@
+# Security
+
+## Reporting a problem
+
+Please report vulnerabilities privately through GitHub's **Security → Report a vulnerability** on this repository, not in a public issue. Include what an attacker needs (a role, network position, a crafted compose file) and what they get. I aim to answer within a week.
+
+## The model
+
+Whoever controls `docker.sock` controls the host. Most Docker panels hold the socket themselves, so a bug in the panel, a stolen session or a malicious teammate means root on every server it manages. Warpdock is built so the panel **cannot** do that, even when it is fully compromised.
+
+| Component | Holds | Trusted to |
+|---|---|---|
+| **Agent** (per host) | `docker.sock`, the stacks directory | Enforce the host's policy on every Docker request |
+| **`/etc/warpdock/policy.yaml`** | Root-owned on the host | Say what stacks may do. Only the host's admin can change it. |
+| **Hub** | Agent connections, the shared database | Route calls to the right agent. Never touches Docker. |
+| **Web** | Users, roles, sessions | Decide who may ask for what |
+
+### What a compromised panel can do
+
+With full control of web and the hub, an attacker can do what an editor can, on every connected host, **within each host's policy**: deploy, change or take down stacks, read their files (including `.env`), read logs, and open shells into containers the policy doesn't single out.
+
+### What it cannot do
+
+Every Docker request the agent makes, including those from the Compose library, goes through the **guard**: an in-process proxy in front of the socket. It allows only the endpoints Compose and Warpdock need, and checks create requests against the policy. Unless `policy.yaml` says otherwise for that stack, it refuses:
+
+- privileged containers, added capabilities, devices, GPUs, extra runtimes and security options,
+- host network, PID, IPC, UTS, user or cgroup namespaces,
+- bind mounts outside the stack's own directory, including through symlinks or the `local` volume driver's options (bind, disks, overlay, proc; only tmpfs, NFS and CIFS volumes may be mounted),
+- volumes and networks that belong to another stack, and non-bridge network drivers,
+- touching containers, volumes or networks of another stack, or of no stack,
+- shells into containers that hold rights the policy granted (`exec: true` lifts that), and copying files in or out of them other than the stack's own volumes and directories (snapshots need those),
+- building images or importing them from a tarball (only pulls by name),
+- changing the stack the agent itself runs in.
+
+So the worst a compromised panel can do on a host with the default policy is what any unprivileged container can do. The checks run twice: once at plan time, so the dashboard can explain them, and again in the guard, so skipping the plan changes nothing. The tests include a corpus of escape attempts that must be refused at both points.
+
+`mode: read-only` in the policy turns a host into one the panel can only look at.
+
+### Between workspaces
+
+Every server call resolves the caller's workspace and role on the server. A workspace's hosts are only reachable through that workspace; the web app checks the host belongs to it before calling the hub. Tests cover both.
+
+### Secrets
+
+- Agent tokens are 32 random bytes, shown once, stored as SHA-256. Removing the host revokes the token within 20 seconds.
+- Stack files (including `.env`) stay on the host. The dashboard fetches them only for users allowed to deploy, and never stores them.
+- The hub's internal API needs `WARPDOCK_INTERNAL_KEY` and must not be routed through the proxy.
+- Log and shell streams use one-use tickets valid for 30 seconds, and the hub checks the browser's `Origin`.
+
+### Containers
+
+Web and hub run as uid 1000 with a read-only root filesystem, no capabilities and `no-new-privileges`, on localhost ports only. The agent runs as root: it holds the socket (root-equivalent anyway) and writes stack directories owned by whatever the containers chose.
+
+## What this does not protect against
+
+- **A compromised host.** Root on the host can edit the policy and read everything on it.
+- **Your images.** A container runs what its image contains. The guard limits its privileges, not its code.
+- **Stacks you granted rights to.** A stack with `privileged: true` or `binds: [/]` can take the host; the policy says so when you write it.
+- **Secrets in stack files**, from anyone with the deploy right on that workspace.
+- **Denial of service by an editor**: they can stop or take down any stack they can see.

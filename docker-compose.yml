@@ -1,0 +1,85 @@
+# Warpdock: web (dashboard, users, permissions) + hub (relays to agents), sharing one SQLite file.
+# Put Caddy or Nginx in front (see deploy/); both ports bind to localhost only.
+#
+#   docker compose up -d                    # prebuilt images
+#   docker compose up -d --build            # build from source
+#
+# To also deploy to this machine, set COMPOSE_PROFILES=agent and WARPDOCK_AGENT_TOKEN in .env (see .env.example).
+services:
+  web:
+    build:
+      context: .
+      target: web
+    image: ghcr.io/biohazard786/warpdock-web:${WARPDOCK_VERSION:-latest}
+    env_file: .env
+    environment:
+      # Fixed inside the container; WARPDOCK_PORT and WARPDOCK_HUB_PORT pick the host ports below.
+      PORT: "3000"
+      WARPDOCK_DB_PATH: /data/warpdock.db
+      WARPDOCK_HUB_INTERNAL_URL: http://hub:8080
+    volumes:
+      - data:/data
+    ports:
+      - "127.0.0.1:${WARPDOCK_PORT:-3000}:3000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  hub:
+    build:
+      context: .
+      target: hub
+      args:
+        VERSION: ${WARPDOCK_VERSION:-dev}
+    image: ghcr.io/biohazard786/warpdock-hub:${WARPDOCK_VERSION:-latest}
+    env_file: .env
+    environment:
+      WARPDOCK_HUB_PORT: "8080"
+      WARPDOCK_DB_PATH: /data/warpdock.db
+    volumes:
+      - data:/data
+    ports:
+      # Only /agent/ws, /agent/stream/* and /stream may be public; route them here from your proxy. Never /internal/*.
+      - "127.0.0.1:${WARPDOCK_HUB_PORT:-8080}:8080"
+    # The web app creates the database on start.
+    depends_on:
+      web:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  # Optional: the agent for this same machine (COMPOSE_PROFILES=agent). A container of its own, so web and hub
+  # never hold the Docker socket. On every other machine, run the command the Hosts page shows instead.
+  agent:
+    profiles: [agent]
+    build:
+      context: .
+      target: agent
+      args:
+        VERSION: ${WARPDOCK_VERSION:-dev}
+    image: ghcr.io/biohazard786/warpdock-agent:${WARPDOCK_VERSION:-latest}
+    environment:
+      # A single-label host on the Compose network may use ws:// (protocol §3).
+      WARPDOCK_HUB_URL: ws://hub:8080/agent/ws
+      WARPDOCK_AGENT_TOKEN: ${WARPDOCK_AGENT_TOKEN:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Same path inside and out, so relative binds in compose files mean the same to Docker.
+      - /opt/stacks:/opt/stacks
+      - /var/lib/warpdock:/var/lib/warpdock
+      # Root-owned on the host; the panel can never loosen it.
+      - /etc/warpdock:/etc/warpdock:ro
+    depends_on: [hub]
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+volumes:
+  data:

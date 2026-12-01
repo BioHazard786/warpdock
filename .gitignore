@@ -1,0 +1,31 @@
+# ---- env and secrets
+.env
+.env.*
+!.env.example
+*.pem
+
+# ---- data
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# ---- go
+engine/dist/
+*.test
+*.out
+go.work
+go.work.sum
+
+# ---- local AI tooling
+.gortex/
+.rules
+.claude/skills/generated/
+
+# ---- misc
+.DS_Store
+*.log
+*.tmp
+.idea/
+*.swp
+*~

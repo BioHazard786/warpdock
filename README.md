@@ -1,0 +1,43 @@
+# Warpdock
+
+A Docker Compose manager for people who run servers for other people. The panel can't own your servers, and a bad deploy undoes itself, data included. Self-hosted, two small containers for the panel, one agent per host.
+
+## What it does
+
+- **Every host in one place.** An agent on each Docker host dials the panel, so hosts behind NAT need no open ports.
+- **Plan before you deploy.** Edit `compose.yaml` and `.env` in the browser, see what changes, which containers get recreated and how much data gets snapshotted.
+- **Undo, data included.** Each deploy snapshots the stack's volumes and bind directories, then watches the new containers. If one fails or turns unhealthy, the old files, images and data come back. Even if the agent crashes halfway.
+- **The panel can't take the host.** Only the agent touches Docker, through a guard that enforces a root-owned `policy.yaml` on the host. No privileged containers, host mounts or foreign volumes unless the host's admin wrote that line.
+- **Workspaces for clients.** Owners, admins, editors, viewers and read-only clients, invite-only, with two-factor and an audit log.
+- **Live logs** from any container, and **shells** into your stacks' containers, streamed through the panel.
+- **Picks up Dockge stacks** as they are: same `/opt/stacks` layout. Stacks started some other way show up read-only.
+
+## Self-host
+
+```bash
+git clone https://github.com/BioHazard786/warpdock.git && cd warpdock
+cp .env.example .env        # set the URL and two secrets; two more lines also deploy to this server
+docker compose up -d
+```
+
+Put a reverse proxy in front, open `https://dock.example.com/setup` (your domain), create the admin account, then add your first host on **Hosts**. Proxy configs, the host policy, every setting and backups are in [DEPLOY.md](DEPLOY.md). What it protects against, and what it doesn't: [SECURITY.md](SECURITY.md).
+
+## Things it won't do
+
+- Swarm or Kubernetes. Compose on plain Docker hosts only.
+- Hold `docker.sock` in the panel. Ever.
+- Scale out. One SQLite file, one hub. That's the feature.
+
+## Hack on it
+
+`web/` TanStack Start app, owns the schema · `engine/` Go hub, agent, guard and deploy loop · `protocol/` the [contracts](protocol/PROTOCOL.md) between them · `deploy/` proxy samples.
+
+You need Go 1.27 and Bun. Follow [local development](DEPLOY.md#local-development), then `make dev-web`, `make dev-hub` and `make dev-agent`. `make test` runs the unit tests, `make test-docker` the ones against a real Docker daemon.
+
+Releasing: push a `v*` tag. The web, hub and agent images build themselves.
+
+## Family
+
+[Warppulse](https://github.com/BioHazard786/warppulse) tells you when something is down. Warpdock is how you fix it.
+
+[MIT](LICENSE)

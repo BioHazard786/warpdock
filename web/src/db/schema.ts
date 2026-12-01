@@ -1,0 +1,63 @@
+// Warpdock tables. Drizzle owns the schema; the hub reads `agents` with raw SQL and must see exactly
+// the columns in protocol/schema.sql, so renaming anything here means updating engine/internal/store.
+// Timestamps are unix milliseconds everywhere (integer), JSON lives in text columns.
+import { sql } from "drizzle-orm";
+import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+
+import { organization, user } from "./auth-schema";
+
+/** JSON stored in text columns; typed so server functions can serialise it. */
+export type Json =
+  | string
+  | number
+  | boolean
+  | null
+  | Json[]
+  | { [key: string]: Json };
+export type JsonObject = Record<string, Json>;
+
+const id = () =>
+  text("id")
+    .primaryKey()
+    .$defaultFn(() => crypto.randomUUID());
+
+const nowMs = sql`(cast(unixepoch('subsecond') * 1000 as integer))`;
+
+const createdAt = () =>
+  integer("created_at", { mode: "timestamp_ms" }).default(nowMs).notNull();
+
+const orgId = () =>
+  text("organization_id")
+    .notNull()
+    .references(() => organization.id, { onDelete: "cascade" });
+
+/** One per Docker host. The token is shown once; only its SHA-256 (hex) is stored. */
+export const agents = sqliteTable(
+  "agents",
+  {
+    createdAt: createdAt(),
+    id: id(),
+    // Hub-owned: bumped every 20 s while the agent is connected.
+    lastSeenAt: integer("last_seen_at", { mode: "timestamp_ms" }),
+    name: text("name").notNull(),
+    organizationId: orgId(),
+    tokenHash: text("token_hash").notNull().unique(),
+  },
+  (t) => [index("agents_org_idx").on(t.organizationId)]
+);
+
+export const auditLog = sqliteTable(
+  "audit_log",
+  {
+    action: text("action").notNull(),
+    actorId: text("actor_id").references(() => user.id, {
+      onDelete: "set null",
+    }),
+    createdAt: createdAt(),
+    id: id(),
+    meta: text("meta", { mode: "json" }).$type<JsonObject>(),
+    organizationId: orgId(),
+    target: text("target"),
+  },
+  (t) => [index("audit_org_idx").on(t.organizationId, t.createdAt)]
+);
