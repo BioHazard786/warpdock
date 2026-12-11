@@ -89,7 +89,7 @@ func up(ctx context.Context, t *testing.T, g *guard.Guard, stacks, name, yaml st
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, _, err := newCompose(c)
+	s, _, err := newCompose(c, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

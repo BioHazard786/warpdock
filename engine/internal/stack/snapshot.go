@@ -97,11 +97,12 @@ func stopServices(ctx context.Context, c *client.Client, cs []container.Summary,
 }
 
 // copyOut writes each mount as dir/<index>.tar.
-func copyOut(ctx context.Context, c *client.Client, mounts []Mount, dir string) error {
+func copyOut(ctx context.Context, c *client.Client, mounts []Mount, dir string, prog *progress) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	for i, mt := range mounts {
+		prog.Printf("Snapshot: copying %s %s", mt.Kind, mt.Name)
 		if err := copyMount(ctx, c, mt.Container, mt.Destination, filepath.Join(dir, strconv.Itoa(i)+".tar")); err != nil {
 			return fmt.Errorf("copying %s %s: %w", mt.Kind, mt.Name, err)
 		}

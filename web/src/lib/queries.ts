@@ -2,11 +2,14 @@ import { queryOptions } from "@tanstack/react-query";
 
 import { listAuditFn } from "@/server/functions/admin";
 import { hostStatsFn, listAgentsFn } from "@/server/functions/agents";
+import { listChannelsFn, listEventsFn } from "@/server/functions/alerts";
 import { getSessionFn } from "@/server/functions/session";
 import {
   deployStatusFn,
   listStacksFn,
   stackFilesFn,
+  stackHistoryFn,
+  stackUpdatesFn,
 } from "@/server/functions/stacks";
 
 export const sessionQuery = queryOptions({
@@ -48,6 +51,29 @@ export const deployStatusQuery = (agentId: string, stack: string) =>
     queryKey: ["deploy-status", agentId, stack],
     refetchInterval: (query) => (query.state.data?.running ? 3000 : false),
   });
+
+export const stackHistoryQuery = (agentId: string, stack: string) =>
+  queryOptions({
+    queryFn: () => stackHistoryFn({ data: { agentId, stack } }),
+    queryKey: ["stack-history", agentId, stack],
+  });
+
+export const stackUpdatesQuery = (agentId: string, stack: string) =>
+  queryOptions({
+    queryFn: () => stackUpdatesFn({ data: { agentId, stack } }),
+    queryKey: ["stack-updates", agentId, stack],
+  });
+
+export const eventsQuery = queryOptions({
+  queryFn: () => listEventsFn(),
+  queryKey: ["events"],
+  refetchInterval: 30_000,
+});
+
+export const channelsQuery = queryOptions({
+  queryFn: () => listChannelsFn(),
+  queryKey: ["channels"],
+});
 
 export const auditQuery = queryOptions({
   queryFn: () => listAuditFn(),

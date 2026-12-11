@@ -1,4 +1,11 @@
-import { IconAlertCircle, IconMoodEmpty } from "@tabler/icons-react";
+import {
+  IconAlertCircle,
+  IconArrowBackUp,
+  IconCircleCheck,
+  IconCircleX,
+  IconMoodEmpty,
+  IconPlayerPause,
+} from "@tabler/icons-react";
 import type { Icon } from "@tabler/icons-react";
 import { cn } from "cn";
 import type { ComponentProps, ReactNode } from "react";
@@ -61,6 +68,43 @@ export const StatusBadge = ({
 }) => {
   const meta = statusMeta(status);
   return <Badge className={TONE_BADGE[meta.tone]}>{label ?? meta.label}</Badge>;
+};
+
+const OUTCOMES = {
+  deployed: {
+    className: "text-up-ink",
+    icon: IconCircleCheck,
+    label: "Deployed",
+  },
+  failed: { className: "text-down-ink", icon: IconCircleX, label: "Failed" },
+  interrupted: {
+    className: "text-muted-foreground",
+    icon: IconPlayerPause,
+    label: "Interrupted",
+  },
+  "rolled-back": {
+    className: "text-down-ink",
+    icon: IconArrowBackUp,
+    label: "Rolled back",
+  },
+} as const;
+
+/** How a change ended: a tinted icon and a quiet word; on a phone the icon alone, still read out. Nothing for an outcome it does not know. */
+export const OutcomeLabel = ({ outcome }: { outcome: string }) => {
+  if (!Object.hasOwn(OUTCOMES, outcome)) {
+    return null;
+  }
+  const {
+    className,
+    icon: Icon,
+    label,
+  } = OUTCOMES[outcome as keyof typeof OUTCOMES];
+  return (
+    <span className="text-muted-foreground flex items-center gap-1.5 text-xs">
+      <Icon aria-hidden className={cn("size-3.5", className)} />
+      <span className="max-sm:sr-only">{label}</span>
+    </span>
+  );
 };
 
 /** Serif page title + one-line subtitle, as on every warp tool. */

@@ -61,3 +61,37 @@ export const auditLog = sqliteTable(
   },
   (t) => [index("audit_org_idx").on(t.organizationId, t.createdAt)]
 );
+
+/** Where a workspace's alerts go. The secret is sealed (lib/secrets.ts); the hub opens it to send. */
+export const channels = sqliteTable(
+  "channels",
+  {
+    config: text("config", { mode: "json" }).$type<JsonObject>().notNull(),
+    createdAt: createdAt(),
+    id: id(),
+    name: text("name").notNull(),
+    organizationId: orgId(),
+    secret: text("secret"),
+    type: text("type").notNull(),
+  },
+  (t) => [index("channels_org_idx").on(t.organizationId)]
+);
+
+/** What happened on the hosts. Hub-owned: written there, each event once (protocol/schema.sql). */
+export const events = sqliteTable(
+  "events",
+  {
+    agentId: text("agent_id").references(() => agents.id, {
+      onDelete: "set null",
+    }),
+    container: text("container"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    deploy: text("deploy"),
+    id: text("id").primaryKey(),
+    kind: text("kind").notNull(),
+    organizationId: orgId(),
+    stack: text("stack"),
+    text: text("text").notNull(),
+  },
+  (t) => [index("events_org_idx").on(t.organizationId, t.createdAt)]
+);

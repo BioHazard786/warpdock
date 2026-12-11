@@ -15,6 +15,8 @@ describe(visibleNav, () => {
   it("hides what a client may not read and drops groups left empty", () => {
     expect(labels("client")).not.toContain("Audit log");
     expect(labels("client")).not.toContain("Hosts");
+    expect(labels("client")).not.toContain("Alerts");
+    expect(labels("editor")).toContain("Alerts");
   });
 
   it("gives every destination its own G-sequence key", () => {

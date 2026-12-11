@@ -17,7 +17,7 @@ Whoever controls `docker.sock` controls the host. Most Docker panels hold the so
 
 ### What a compromised panel can do
 
-With full control of web and the hub, an attacker can do what an editor can, on every connected host, **within each host's policy**: deploy, change or take down stacks, read their files (including `.env`), read logs, and open shells into containers the policy doesn't single out.
+With full control of web and the hub, an attacker can do what an editor can, on every connected host, **within each host's policy**: deploy, change or take down stacks, turn on auto-update, undo deploys (putting a stack's data back to an older snapshot; what it replaces is snapshotted first, on the host), read their files (including `.env`), read logs, and open shells into containers the policy doesn't single out.
 
 ### What it cannot do
 
@@ -30,6 +30,7 @@ Every Docker request the agent makes, including those from the Compose library, 
 - touching containers, volumes or networks of another stack, or of no stack,
 - shells into containers that hold rights the policy granted (`exec: true` lifts that), and copying files in or out of them other than the stack's own volumes and directories (snapshots need those),
 - building images or importing them from a tarball (only pulls by name),
+- tagging an image, except pointing a tag back at an image of the same repository when no other stack's container uses that tag, and deleting images other than by ID without `force` (so never one a container uses),
 - changing the stack the agent itself runs in.
 
 So the worst a compromised panel can do on a host with the default policy is what any unprivileged container can do. The checks run twice: once at plan time, so the dashboard can explain them, and again in the guard, so skipping the plan changes nothing. The tests include a corpus of escape attempts that must be refused at both points.
@@ -43,6 +44,7 @@ Every server call resolves the caller's workspace and role on the server. A work
 ### Secrets
 
 - Agent tokens are 32 random bytes, shown once, stored as SHA-256. Removing the host revokes the token within 20 seconds.
+- Alert channel secrets (bot tokens, webhook URLs) are encrypted in the database with a key derived from `WARPDOCK_INTERNAL_KEY`; the dashboard never sends them back. The hub refuses to post alerts to private, loopback or link-local addresses, checked after DNS.
 - Stack files (including `.env`) stay on the host. The dashboard fetches them only for users allowed to deploy, and never stores them.
 - The hub's internal API needs `WARPDOCK_INTERNAL_KEY` and must not be routed through the proxy.
 - Log and shell streams use one-use tickets valid for 30 seconds, and the hub checks the browser's `Origin`.

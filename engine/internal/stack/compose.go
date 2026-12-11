@@ -2,11 +2,14 @@ package stack
 
 import (
 	"context"
+	"errors"
 	"io"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"github.com/docker/cli/cli/command"
 	"github.com/docker/cli/cli/flags"
@@ -21,8 +24,9 @@ import (
 	"github.com/BioHazard786/warpdock/engine/internal/policy"
 )
 
-// newCompose returns a Compose service that talks to Docker only through c.
-func newCompose(c client.APIClient) (api.Compose, *command.DockerCli, error) {
+// newCompose returns a Compose service that talks to Docker only through c, telling events (if
+// any) what it does.
+func newCompose(c client.APIClient, events *progress) (api.Compose, *command.DockerCli, error) {
 	cli, err := command.NewDockerCli(command.WithCombinedStreams(io.Discard))
 	if err != nil {
 		return nil, nil, err
@@ -30,9 +34,39 @@ func newCompose(c client.APIClient) (api.Compose, *command.DockerCli, error) {
 	if err := cli.Initialize(flags.NewClientOptions(), command.WithAPIClient(c)); err != nil {
 		return nil, nil, err
 	}
-	svc, err := compose.NewComposeService(cli, compose.WithPrompt(compose.AlwaysOkPrompt()))
+	opts := []compose.Option{compose.WithPrompt(compose.AlwaysOkPrompt())}
+	if events != nil {
+		opts = append(opts, compose.WithEventProcessor(events))
+	}
+	svc, err := compose.NewComposeService(cli, opts...)
 	return svc, cli, err
 }
+
+// newDryCompose returns a Compose service for planning through c, a planClient.
+//
+// Compose skips what only makes sense once something exists (inspecting an image it did not pull,
+// waiting for a dependency to finish) when its service knows it is a dry run. compose.WithDryRun
+// would put its own dry-run client in front of ours, so our policy checks would never see a
+// create; the flag is set directly instead. A Compose upgrade that renames it fails every plan
+// loudly, and TestDryComposeFlag says so first.
+func newDryCompose(c client.APIClient) (api.Compose, error) {
+	svc, _, err := newCompose(c, nil)
+	if err != nil {
+		return nil, err
+	}
+	v := reflect.ValueOf(svc)
+	if v.Kind() != reflect.Pointer || v.Elem().Kind() != reflect.Struct {
+		return nil, errNoDryRunFlag
+	}
+	f := v.Elem().FieldByName("dryRun")
+	if !f.IsValid() || f.Kind() != reflect.Bool {
+		return nil, errNoDryRunFlag
+	}
+	*(*bool)(unsafe.Pointer(f.UnsafeAddr())) = true
+	return svc, nil
+}
+
+var errNoDryRunFlag = errors.New("this Compose version cannot be told it is planning")
 
 // Violation is a policy violation of one service ("" for a volume or network).
 type Violation struct {

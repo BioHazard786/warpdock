@@ -1,3 +1,6 @@
+import type { z } from "zod";
+
+import type { streamInput } from "@/server/domain/stacks";
 import { streamTicketFn } from "@/server/functions/stacks";
 
 /** The agent's only text frame is {"error"}, before it closes. */
@@ -10,11 +13,11 @@ export const errorOf = (frame: string) => {
 };
 
 /**
- * Opens a container's log or shell stream through the hub (protocol §5). Rejects when the signal
- * aborts before there is a socket; after that the caller closes it.
+ * Opens a container's log or shell, or a deploy's output, through the hub (protocol §5). Rejects
+ * when the signal aborts before there is a socket; after that the caller closes it.
  */
 export const openStream = async (
-  data: { agentId: string; container: string; method: "logs" | "exec" },
+  data: z.input<typeof streamInput>,
   signal: AbortSignal
 ) => {
   const ticket = await streamTicketFn({ data, signal });

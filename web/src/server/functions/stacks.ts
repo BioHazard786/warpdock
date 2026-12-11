@@ -16,6 +16,12 @@ import {
   planStack,
   stackAction,
   stackFiles,
+  stackHistory,
+  stackUpdates,
+  pullInput,
+  pullUpdates,
+  policyInput,
+  setUpdatePolicy,
   streamTicket,
   target,
 } from "../domain/stacks";
@@ -41,6 +47,35 @@ export const deployStatusFn = createServerFn({ method: "GET" })
   .middleware([actorMiddleware])
   .validator(typed(target))
   .handler(({ context, data }) => deployStatus(db, hub, context.actor, data));
+
+export const stackHistoryFn = createServerFn({ method: "GET" })
+  .middleware([actorMiddleware])
+  .validator(typed(target))
+  .handler(({ context, data }) => stackHistory(db, hub, context.actor, data));
+
+export const stackUpdatesFn = createServerFn({ method: "GET" })
+  .middleware([actorMiddleware])
+  .validator(typed(target))
+  .handler(({ context, data }) => stackUpdates(db, hub, context.actor, data));
+
+export const checkUpdatesFn = createServerFn({ method: "POST" })
+  .middleware([actorMiddleware])
+  .validator(typed(target))
+  .handler(({ context, data }) =>
+    stackUpdates(db, hub, context.actor, data, true)
+  );
+
+export const pullUpdatesFn = createServerFn({ method: "POST" })
+  .middleware([actorMiddleware])
+  .validator(typed(pullInput))
+  .handler(({ context, data }) => pullUpdates(db, hub, context.actor, data));
+
+export const setUpdatePolicyFn = createServerFn({ method: "POST" })
+  .middleware([actorMiddleware])
+  .validator(typed(policyInput))
+  .handler(({ context, data }) =>
+    setUpdatePolicy(db, hub, context.actor, data)
+  );
 
 export const planStackFn = createServerFn({ method: "POST" })
   .middleware([actorMiddleware])

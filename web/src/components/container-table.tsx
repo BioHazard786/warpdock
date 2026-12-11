@@ -27,6 +27,30 @@ interface Rights {
   canShell: boolean;
 }
 
+/** Where a container answers: the sites proxy labels route to it, and the ports it publishes. */
+const Reach = ({ ports, urls }: { ports?: string[]; urls?: string[] }) => (
+  <div className="flex flex-wrap gap-x-3 text-xs">
+    {urls?.map((u) =>
+      /^https?:\/\//u.test(u) ? (
+        <a
+          className="underline underline-offset-4"
+          href={u}
+          key={u}
+          rel="noreferrer noopener"
+          target="_blank"
+        >
+          {u}
+        </a>
+      ) : null
+    )}
+    {ports?.map((p) => (
+      <span className="text-muted-foreground font-mono" key={p}>
+        {p}
+      </span>
+    ))}
+  </div>
+);
+
 const ContainerRow = ({
   agentId,
   c,
@@ -48,6 +72,7 @@ const ContainerRow = ({
       <TableCell className="pl-4">
         <div className="font-medium">{c.service ?? c.name}</div>
         <div className="text-muted-foreground font-mono text-xs">{c.name}</div>
+        <Reach ports={c.ports} urls={c.urls} />
       </TableCell>
       <TableCell className="text-muted-foreground hidden max-w-72 truncate font-mono text-xs sm:table-cell">
         {c.image}

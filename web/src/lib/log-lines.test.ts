@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { appendLog, displayLine, EMPTY_LOG, MAX_LINES } from "./log-lines";
+import {
+  appendLog,
+  displayLine,
+  EMPTY_LOG,
+  MAX_LINES,
+  mergeLogs,
+} from "./log-lines";
 
 describe("appendLog", () => {
   it("joins chunks that split a line", () => {
@@ -45,5 +51,36 @@ describe("displayLine", () => {
 
   it("shows the last state of a progress line", () => {
     expect(displayLine("10%\r50%\r100%").text).toBe("100%");
+  });
+});
+
+describe(mergeLogs, () => {
+  it("orders several containers by Docker's time, keeping unstamped lines in place", () => {
+    const web = appendLog(
+      EMPTY_LOG,
+      "2026-12-01T10:00:00.1Z a\ncontinued\n2026-12-01T10:00:00.3Z c\n"
+    );
+    const db = appendLog(EMPTY_LOG, "2026-12-01T10:00:00.19Z b\n");
+    const merged = mergeLogs([
+      ["web", web],
+      ["db", db],
+    ]);
+    expect(
+      merged.map((l) => `${l.source} ${l.raw.split("Z ").at(-1)}`)
+    ).toStrictEqual(["web a", "web continued", "db b", "web c"]);
+    expect(new Set(merged.map((l) => l.key)).size).toBe(4);
+  });
+
+  it("keeps only the newest lines of all of them", () => {
+    const text = Array.from({ length: MAX_LINES }, (_, i) => `l${i}`).join(
+      "\n"
+    );
+    const log = appendLog(EMPTY_LOG, text);
+    expect(
+      mergeLogs([
+        ["a", log],
+        ["b", log],
+      ])
+    ).toHaveLength(MAX_LINES);
   });
 });

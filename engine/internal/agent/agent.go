@@ -4,6 +4,8 @@
 package agent
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +16,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +27,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 
 	"github.com/BioHazard786/warpdock/engine/internal/host"
@@ -34,7 +40,14 @@ type Ops interface {
 	Inventory(ctx context.Context) (*stack.Inventory, error)
 	Files(stack string) (map[string]string, error)
 	Plan(ctx context.Context, stack string, files map[string][]byte) (*stack.Plan, error)
+	PlanRestore(ctx context.Context, stack string, r stack.Restore) (*stack.Plan, error)
 	Deploy(ctx context.Context, stack string, files map[string][]byte, planHash string, o stack.DeployOptions) (*stack.Result, error)
+	History(stack string) ([]stack.Entry, error)
+	DeployLog(stack, id string) (path string, live func() bool, err error)
+	UpdateState(stack string) (*stack.Updates, error)
+	Check(ctx context.Context, stack string) (*stack.Updates, error)
+	Pull(ctx context.Context, stack string, services []string) error
+	SetUpdatePolicy(stack string, p stack.UpdatePolicy) (*stack.Updates, error)
 	Action(ctx context.Context, stack, op string) error
 	ContainerAction(ctx context.Context, id, op string) error
 	ContainerClient(ctx context.Context, id string) (*client.Client, error)
@@ -49,9 +62,82 @@ type Agent struct {
 	Host       *host.Reader
 	Log        *slog.Logger
 	MinBackoff time.Duration // default 1s
+	Outbox     string        // directory of events the hub has not acknowledged yet
 
 	mu      sync.Mutex
 	deploys map[string]deployStatus
+	send    func(proto.Frame) error // the hub connection's, while there is one
+}
+
+const maxOutbox = 1000 // events kept for an absent hub; the oldest go first
+
+var eventID = regexp.MustCompile(`^[\w.-]{1,64}$`)
+
+// Emit sends an event to the hub. It is kept on disk until the hub acknowledges it, so an event
+// survives a lost connection and an agent restart; the hub stores each ID once.
+func (a *Agent) Emit(e proto.Event) {
+	if e.ID == "" {
+		e.ID = time.Now().UTC().Format("20060102T150405.000000") + "-" + strconv.Itoa(rand.N(1<<30))
+	}
+	if e.At.IsZero() {
+		e.At = time.Now().UTC()
+	}
+	if err := a.queue(e); err != nil {
+		a.Log.Error("keeping an event for the hub", "kind", e.Kind, "error", err)
+	}
+	a.mu.Lock()
+	send := a.send
+	a.mu.Unlock()
+	if send != nil {
+		send(proto.Frame{Type: "event", Event: &e})
+	}
+}
+
+func (a *Agent) queue(e proto.Event) error {
+	if a.Outbox == "" {
+		return nil
+	}
+	if err := os.MkdirAll(a.Outbox, 0o700); err != nil {
+		return err
+	}
+	b, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(a.Outbox, e.ID+".tmp")
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(a.Outbox, e.ID+".json")); err != nil {
+		return err
+	}
+	queued, _ := filepath.Glob(filepath.Join(a.Outbox, "*.json"))
+	for _, f := range queued[:max(0, len(queued)-maxOutbox)] {
+		os.Remove(f)
+	}
+	return nil
+}
+
+// flush sends every event the hub has not acknowledged, oldest first.
+func (a *Agent) flush(send func(proto.Frame) error) {
+	if a.Outbox == "" {
+		return
+	}
+	queued, _ := filepath.Glob(filepath.Join(a.Outbox, "*.json"))
+	for _, f := range queued {
+		var e proto.Event
+		if b, err := os.ReadFile(f); err == nil && json.Unmarshal(b, &e) == nil {
+			if send(proto.Frame{Type: "event", Event: &e}) != nil {
+				return
+			}
+		}
+	}
+}
+
+func (a *Agent) acked(id string) {
+	if a.Outbox != "" && eventID.MatchString(id) {
+		os.Remove(filepath.Join(a.Outbox, id+".json"))
+	}
 }
 
 type deployStatus struct {
@@ -135,6 +221,15 @@ func (a *Agent) session(ctx context.Context) error {
 		return err
 	}
 	a.Log.Info("connected to hub", "url", a.URL)
+	a.mu.Lock()
+	a.send = send
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.send = nil
+		a.mu.Unlock()
+	}()
+	go a.flush(send)
 	go func() {
 		t := time.NewTicker(proto.PingEvery)
 		defer t.Stop()
@@ -176,14 +271,19 @@ func (a *Agent) session(ctx context.Context) error {
 			}()
 		case "stream":
 			go a.stream(ctx, f) // outlives this connection; it has its own
+		case "ack":
+			a.acked(f.ID)
 		}
 	}
 }
 
 type params struct {
-	Stack, Container, Op, PlanHash string
-	Files                          map[string]string
-	SkipSnapshot                   bool
+	Stack, Container, Op, PlanHash, By string
+	Files                              map[string]string
+	SkipSnapshot                       bool
+	Restore                            *stack.Restore
+	Services                           []string
+	Policy                             *stack.UpdatePolicy
 }
 
 func bytesOf(files map[string]string) map[string][]byte {
@@ -226,12 +326,18 @@ func (a *Agent) handle(ctx context.Context, f proto.Frame) (any, error) {
 		files, err := a.Ops.Files(p.Stack)
 		return map[string]any{"files": files}, err
 	case "plan":
+		if p.Restore != nil {
+			if p.Files != nil {
+				return nil, errors.New("a restore takes its files from the history")
+			}
+			return a.Ops.PlanRestore(ctx, p.Stack, *p.Restore)
+		}
 		return a.Ops.Plan(ctx, p.Stack, bytesOf(p.Files))
 	case "deploy":
 		if !a.startDeploy(p.Stack) {
 			return nil, fmt.Errorf("stack %s is already being deployed", p.Stack)
 		}
-		r, err := a.Ops.Deploy(ctx, p.Stack, bytesOf(p.Files), p.PlanHash, stack.DeployOptions{SkipSnapshot: p.SkipSnapshot})
+		r, err := a.Ops.Deploy(ctx, p.Stack, bytesOf(p.Files), p.PlanHash, stack.DeployOptions{SkipSnapshot: p.SkipSnapshot, By: p.By, Restore: p.Restore})
 		st := deployStatus{Last: r}
 		if err != nil {
 			st.Error = err.Error()
@@ -240,8 +346,35 @@ func (a *Agent) handle(ctx context.Context, f proto.Frame) (any, error) {
 		return r, err
 	case "deploy.status":
 		a.mu.Lock()
-		defer a.mu.Unlock()
-		return a.deploys[p.Stack], nil
+		st, ok := a.deploys[p.Stack]
+		a.mu.Unlock()
+		if !ok { // since the agent started: the last deploy the host recorded
+			if h, err := a.Ops.History(p.Stack); err == nil && len(h) > 0 {
+				st.Last = &stack.Result{ID: h[0].ID, Outcome: h[0].Outcome, Reason: h[0].Reason}
+			}
+		}
+		return st, nil
+	case "history":
+		h, err := a.Ops.History(p.Stack)
+		return map[string]any{"deploys": h}, err
+	case "updates":
+		return a.Ops.UpdateState(p.Stack)
+	case "updates.check":
+		return a.Ops.Check(ctx, p.Stack)
+	case "updates.pull":
+		if len(p.Services) == 0 {
+			return nil, errors.New("name the services to pull")
+		}
+		// Not cancelled with the connection: a pull cut short leaves nothing useful.
+		if err := a.Ops.Pull(context.WithoutCancel(ctx), p.Stack, p.Services); err != nil {
+			return nil, err
+		}
+		return a.Ops.UpdateState(p.Stack)
+	case "updates.policy":
+		if p.Policy == nil {
+			return nil, errors.New("policy is required")
+		}
+		return a.Ops.SetUpdatePolicy(p.Stack, *p.Policy)
 	case "action":
 		// Not cancelled with the connection: half a restart leaves services stopped.
 		return struct{}{}, a.Ops.Action(context.WithoutCancel(ctx), p.Stack, p.Op)
@@ -290,6 +423,10 @@ func (a *Agent) stream(ctx context.Context, f proto.Frame) {
 		err = a.logs(ctx, ws, f.Params)
 	case "exec":
 		err = a.exec(ctx, ws, f.Params)
+	case "deploy":
+		err = a.deployLog(ctx, ws, f.Params)
+	case "stats":
+		err = a.stats(ctx, ws, f.Params)
 	default:
 		err = fmt.Errorf("unknown stream %q", f.Method)
 	}
@@ -345,6 +482,121 @@ func (a *Agent) logs(ctx context.Context, ws *websocket.Conn, raw json.RawMessag
 		return nil // the browser left
 	}
 	return err
+}
+
+// deployLog sends a deploy's log one line per binary frame, and follows it while the deploy runs.
+func (a *Agent) deployLog(ctx context.Context, ws *websocket.Conn, raw json.RawMessage) error {
+	var p struct {
+		Stack, ID string
+		Wait      bool // for a deploy about to start: the browser opens this as it asks for one
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return err
+	}
+	path, live, err := a.Ops.DeployLog(p.Stack, p.ID)
+	for i := 0; p.Wait && i < 60 && (err != nil || !live()); i++ {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(250 * time.Millisecond):
+		}
+		path, live, err = a.Ops.DeployLog(p.Stack, p.ID)
+	}
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	ctx = ws.CloseRead(ctx) // ends it when the browser goes away
+	r := bufio.NewReader(f)
+	var line []byte
+	ending := false
+	for {
+		b, err := r.ReadBytes('\n')
+		line = append(line, b...)
+		if err == nil {
+			if ws.Write(ctx, websocket.MessageBinary, bytes.TrimSuffix(line, []byte("\n"))) != nil {
+				return nil
+			}
+			line = nil
+			continue
+		}
+		if !errors.Is(err, io.EOF) {
+			return err
+		}
+		if ending {
+			return nil
+		}
+		// Lines written just before the deploy ended are read once more, then it is over.
+		ending = !live()
+		if !ending {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+	}
+}
+
+// sample is one moment of a container's resource use.
+type sample struct {
+	CPU      float64 `json:"cpu"` // percent of one core
+	Memory   uint64  `json:"memory"`
+	MemLimit uint64  `json:"memoryLimit"`
+	Rx       uint64  `json:"rx"` // bytes since the container started
+	Tx       uint64  `json:"tx"`
+}
+
+// sampleOf reads a Docker stats message the way `docker stats` does.
+func sampleOf(s *container.StatsResponse) sample {
+	out := sample{Memory: s.MemoryStats.Usage, MemLimit: s.MemoryStats.Limit}
+	if cache := s.MemoryStats.Stats["inactive_file"]; cache < out.Memory { // page cache the kernel gives back
+		out.Memory -= cache
+	}
+	cpu := float64(s.CPUStats.CPUUsage.TotalUsage) - float64(s.PreCPUStats.CPUUsage.TotalUsage)
+	system := float64(s.CPUStats.SystemUsage) - float64(s.PreCPUStats.SystemUsage)
+	if cpu > 0 && system > 0 && s.PreCPUStats.SystemUsage > 0 {
+		out.CPU = cpu / system * float64(max(s.CPUStats.OnlineCPUs, 1)) * 100
+	}
+	for _, n := range s.Networks {
+		out.Rx, out.Tx = out.Rx+n.RxBytes, out.Tx+n.TxBytes
+	}
+	return out
+}
+
+// stats sends a container's resource use, one binary frame of JSON about every second.
+func (a *Agent) stats(ctx context.Context, ws *websocket.Conn, raw json.RawMessage) error {
+	var p struct{ Container string }
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return err
+	}
+	ctx = ws.CloseRead(ctx) // ends it when the browser goes away
+	res, err := a.Docker.ContainerStats(ctx, p.Container, client.ContainerStatsOptions{Stream: true})
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	dec := json.NewDecoder(res.Body)
+	for {
+		var s container.StatsResponse
+		if err := dec.Decode(&s); err != nil {
+			if ctx.Err() != nil || errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		b, err := json.Marshal(sampleOf(&s))
+		if err != nil {
+			return err
+		}
+		if ws.Write(ctx, websocket.MessageBinary, b) != nil {
+			return nil // the browser left
+		}
+	}
 }
 
 func (a *Agent) exec(ctx context.Context, ws *websocket.Conn, raw json.RawMessage) error {

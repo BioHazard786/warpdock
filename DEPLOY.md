@@ -28,19 +28,22 @@ Nothing binds a public port, and agents need no open ports: they dial out. Chang
 ## 1. Run the panel
 
 ```bash
-git clone https://github.com/BioHazard786/warpdock.git && cd warpdock
-cp .env.example .env
+mkdir warpdock && cd warpdock
+curl -fsSL https://raw.githubusercontent.com/BioHazard786/warpdock/main/docker-compose.yml -o docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/BioHazard786/warpdock/main/.env.example -o .env
 openssl rand -hex 32     # run twice, one per secret
 ```
 
 Set these in `.env`: `WARPDOCK_PUBLIC_URL=https://dock.example.com`, `WARPDOCK_AUTH_SECRET`, `WARPDOCK_INTERNAL_KEY`, and `WARPDOCK_SETUP_TOKEN` (any password; it stops a stranger from claiming the instance first).
 
 ```bash
-docker compose up -d                            # add --build to build from source
+docker compose up -d
 curl -s http://127.0.0.1:3000/api/healthz
 curl -s http://127.0.0.1:8080/healthz
 docker compose ps                               # both "healthy"
 ```
+
+To pin a release instead of `latest`, set `WARPDOCK_VERSION=v0.1.0` in `.env`. To run your own changes, clone the repository and run `make up`, which builds the images under the local tag `dev`.
 
 ## 2. Hook up your proxy
 
@@ -143,15 +146,39 @@ On a stack, edit `compose.yaml` and any other file (`.env` included), then **Pla
 4. watches the new containers for the health window,
 5. on any failure, puts back the old files, images and data.
 
-It runs to the end even if the browser or the hub goes away. If the agent itself dies mid-deploy, it finishes the rollback when it starts again. A deploy is refused when the snapshot would not fit on the disk; tick **Skip the data snapshot** to deploy without one. Images the host lacks are pulled first, while the old version still runs. After a reload the stack page picks a running deploy up again.
+While it runs, the stack page shows what it does: pulls, the snapshot, each container Compose creates, the health gate, a rollback. It runs to the end even if the browser or the hub goes away. If the agent itself dies mid-deploy, it finishes the rollback when it starts again. A deploy is refused when the snapshot would not fit on the disk; tick **Skip the data snapshot** to deploy without one. Images the host lacks are pulled first, while the old version still runs. After a reload the stack page picks a running deploy up again.
 
-The host keeps the newest three snapshots of each stack, in `WARPDOCK_DATA_DIR`. They include what a rolled-back version left behind: its volumes as archives there, its bind directories renamed to `.<name>.failed-<deploy>` next to the original. Older ones are deleted.
+### Undo
+
+On a stack's **History** tab, **Undo** on a deploy that went through puts back the files from before it and the images the stack ran then. An image the host no longer has is pulled again by its digest. Tick **Also put back the data** to restore its volumes and directories too, while the host still keeps that deploy's data snapshot: everything written since leaves them, and goes into a fresh snapshot first. An undo is a deploy like any other, planned first, health-gated and rolled back if it fails, so an undo can be undone too. Files a later deploy added are left alone.
+
+### Updates
+
+The agent asks the registries once a day whether the tags your stacks use (`nginx:1.27`, `:latest`) name newer images, one lookup per image. A stack's **Updates** show what it found; **Check now** asks again. **Update** pulls the new images, which restarts nothing, then plans: the plan lists each service as `new version` and the deploy runs like any other, snapshot and rollback included. If the tag moves again between plan and deploy, the deploy is refused.
+
+Turn on **auto-update** per stack to let the host do this itself: once a day inside a window (UTC), for images it has known for at least the minimum age, even while the panel is offline. It skips a stack whose files no longer match what runs. An update that rolls back, or that someone undoes, is **held**: auto-update never installs that image again, only a newer one. After a rollback the tag is pointed back at the image that worked, unless another stack on the host uses the same tag.
+
+Images that only removed history entries could go back to are deleted from the host; Docker keeps any a container still uses.
+
+An image no registry can answer for (one built on the host, say) is reported on the stack's Updates and does not stop the others from updating; give its service `pull_policy: never` to leave it out.
+
+Private registries: log in on the host (`docker login`) and add `-v /root/.docker/config.json:/root/.docker/config.json:ro` to the agent's command.
+
+Every deploy is recorded on the host, in `WARPDOCK_DATA_DIR`: what changed, who ran it, how it ended, its output, and the stack's files from before it. The newest three of each stack also keep their data snapshot and what a rolled-back version left behind: its volumes as archives there, its bind directories renamed to `.<name>.failed-<deploy>` next to the original (and those an undo replaced, to `.<name>.replaced-<deploy>`). Older deploys lose their data; after twenty, the record goes too.
 
 `compose.yaml` is read like the `docker compose` CLI does, `COMPOSE_PROFILES` in `.env` included, except that `include`, `build`, `extends` from another file, `label_file` and `compose.override.yaml` are refused.
 
+A stack's **Containers** show each running one's CPU, memory and network over the last three minutes, the ports it publishes, and links to the sites its Traefik or Caddy labels route to it. **Logs** can follow all containers at once, merged by time, and search them.
+
 Stacks started outside Warpdock (no directory under the stacks root) are listed read-only.
 
-## 7. Settings
+## 7. Alerts
+
+**Alerts** lists what happened on your hosts: rolled-back deploys, updates, containers that turn unhealthy or keep restarting, and hosts whose agent has been gone for two minutes. Owners and admins add channels there (Telegram, Discord, Slack, ntfy, a signed webhook, or email), each with a **Test** button. The agent keeps events on disk until the hub has them, so nothing is lost while the panel is down.
+
+Channel secrets are encrypted with a key derived from `WARPDOCK_INTERNAL_KEY`: after changing it, add the channels again. For safety the hub never posts to private or loopback addresses, so a webhook or ntfy server needs a public address. Email goes through the SMTP server set in `.env` (`WARPDOCK_SMTP_*`).
+
+## 8. Settings
 
 One file, `.env`, for Compose, the web app and the hub. Apply changes with `docker compose up -d`.
 
@@ -166,8 +193,9 @@ One file, `.env`, for Compose, the web app and the hub. Apply changes with `dock
 | `WARPDOCK_VERSION` | `latest` | Image tag, e.g. `v0.1.0` |
 | `COMPOSE_PROFILES` | empty | `agent` also runs an agent on this server |
 | `WARPDOCK_AGENT_TOKEN` | empty | That agent's token: `wda_` and at least 43 random characters |
+| `WARPDOCK_SMTP_HOST`, `_PORT`, `_USERNAME`, `_PASSWORD`, `_FROM` | empty, port `587` | The mail server for email alerts |
 
-## 8. Backups
+## 9. Backups
 
 The panel's state is one SQLite file: users, workspaces, hosts, audit log. Stacks live on the hosts, in the stacks directory. Back that up like any other data.
 
@@ -186,7 +214,7 @@ docker compose run --rm -T --no-deps web sh -c \
 docker compose up -d
 ```
 
-## 9. Updating
+## 10. Updating
 
 ```bash
 docker compose pull && docker compose up -d

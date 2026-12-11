@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/BioHazard786/warpdock/engine/internal/notify"
+	"github.com/BioHazard786/warpdock/engine/internal/secrets"
 	"io"
 	"log/slog"
 	"net/http"
@@ -306,4 +308,59 @@ func TestOnlyTheAskedAgentOpensAStream(t *testing.T) {
 		t.Errorf("unknown stream: %v", err)
 	}
 	_ = h
+}
+
+// A host whose agent stays away is reported once, and once more when it is back.
+func TestHostOfflineAndBack(t *testing.T) {
+	h, srv, s := setup(t)
+	h.OfflineAfter = 30 * time.Millisecond
+	kinds := func() string {
+		rows, _ := s.DB.Query(`SELECT kind FROM events WHERE agent_id = 'agent-one' ORDER BY created_at, kind`)
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var k string
+			rows.Scan(&k)
+			out = append(out, k)
+		}
+		return strings.Join(out, ",")
+	}
+	answer := func(proto.Frame) proto.Frame { return proto.Frame{} }
+	ws := agent(t, srv, "wda_one", answer)
+	ws.CloseNow()
+	time.Sleep(150 * time.Millisecond)
+	if got := kinds(); got != "host.offline" {
+		t.Fatalf("after leaving: %q", got)
+	}
+	agent(t, srv, "wda_one", answer)
+	time.Sleep(50 * time.Millisecond)
+	if got := kinds(); got != "host.offline,host.online" {
+		t.Errorf("after coming back: %q", got)
+	}
+	// A quick reconnect is no news, and a removed host is not reported.
+	two := agent(t, srv, "wda_two", answer)
+	two.CloseNow()
+	agent(t, srv, "wda_two", answer).CloseNow()
+	s.DB.Exec(`DELETE FROM agents WHERE id = 'agent-two'`)
+	time.Sleep(150 * time.Millisecond)
+	var n int
+	s.DB.QueryRow(`SELECT count(*) FROM events WHERE agent_id = 'agent-two'`).Scan(&n)
+	if n != 0 {
+		t.Errorf("%d events about a removed host", n)
+	}
+}
+
+func TestTestChannel(t *testing.T) {
+	h, srv, s := setup(t)
+	s.DB.Exec(`INSERT INTO channels (id, organization_id, name, type, config, created_at) VALUES ('c1', 'org', 'ops', 'ntfy', '{"server":"https://ntfy.invalid","topic":"x"}', 0)`)
+	if code, _ := internal(t, srv, "POST", "/internal/channels/c1/test", ""); code != 503 {
+		t.Errorf("without a sender: %d", code)
+	}
+	h.Notify = &notify.Sender{Secrets: secrets.New(key)}
+	if code, body := internal(t, srv, "POST", "/internal/channels/c1/test", ""); code != 502 || !strings.Contains(body, "error") {
+		t.Errorf("unreachable channel: %d %s", code, body)
+	}
+	if code, _ := internal(t, srv, "POST", "/internal/channels/nope/test", ""); code != 404 {
+		t.Errorf("unknown channel: %d", code)
+	}
 }

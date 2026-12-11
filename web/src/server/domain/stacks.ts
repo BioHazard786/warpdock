@@ -1,8 +1,9 @@
 // Stacks live on the hosts, not in the database: every call goes through the hub to the host's agent,
 // whose guard and policy.yaml have the last word. Here we only check who may ask.
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 
+import { member, user } from "@/db/auth-schema";
 import type { Db } from "@/db/client";
 import { agents } from "@/db/schema";
 import type { JsonObject } from "@/db/schema";
@@ -19,13 +20,19 @@ export interface ContainerInfo {
   id: string;
   image: string;
   name: string;
+  /** Published on the host, as "8080→80/tcp". */
+  ports?: string[];
   service?: string;
   state: string;
+  /** Where proxy labels route to it. */
+  urls?: string[];
 }
 export interface StackInfo {
   containers: ContainerInfo[];
   managed: boolean;
   name: string;
+  /** Newer images waiting. */
+  updates?: number;
   workingDir?: string;
 }
 export interface Inventory {
@@ -38,6 +45,7 @@ export interface Plan {
   hash: string;
   recreate: string[] | null;
   remove: string[] | null;
+  restore?: { data: boolean; id: string };
   snapshot: {
     bytes: number;
     freeBytes: number;
@@ -49,10 +57,28 @@ export interface Plan {
     | { allow?: string; detail: string; rule: string; service?: string }[]
     | null;
 }
+/** interrupted: the agent stopped before it changed anything, and started the stack again. */
+export type DeployOutcome = "deployed" | "rolled-back" | "interrupted";
 export interface DeployResult {
   id: string;
-  outcome: "deployed" | "rolled-back";
+  outcome: DeployOutcome;
   reason?: string;
+}
+
+/** One deploy as the host recorded it (engine/internal/stack/history.go). */
+export interface HistoryEntry {
+  /** A user ID on the host; here, the member's name. */
+  by?: string;
+  changes: Plan["changes"];
+  /** The data from before the deploy is still on the host. */
+  data: boolean;
+  files: string[];
+  finished: string;
+  id: string;
+  outcome: DeployOutcome;
+  reason?: string;
+  started: string;
+  trigger: string;
 }
 
 /** What the host remembers of the stack's last deploy; empty after its agent restarts. */
@@ -83,7 +109,16 @@ const files = z
   )
   .optional();
 
-export const planInput = target.extend({ files });
+const deployId = z.string().regex(/^[\w.-]+$/u);
+// Undo a deploy: back to how the stack was before it. The host takes the files from its history.
+const restore = z
+  .object({
+    data: z.boolean(),
+    id: deployId,
+  })
+  .optional();
+
+export const planInput = target.extend({ files, restore });
 export const deployInput = planInput.extend({
   planHash: z.string().min(1),
   skipSnapshot: z.boolean().optional(),
@@ -96,11 +131,21 @@ export const containerInput = z.object({
   container: z.string().min(1),
   op: z.enum(["start", "stop", "restart"]),
 });
-export const streamInput = z.object({
-  agentId: z.string().min(1),
-  container: z.string().min(1),
-  method: z.enum(["logs", "exec"]),
-});
+export const streamInput = z.discriminatedUnion("method", [
+  z.object({
+    agentId: z.string().min(1),
+    container: z.string().min(1),
+    method: z.enum(["logs", "exec", "stats"]),
+  }),
+  // A deploy's output: deploy `id`, or with `wait` the one about to start.
+  z.object({
+    agentId: z.string().min(1),
+    id: deployId.optional(),
+    method: z.literal("deploy"),
+    stack: stackName,
+    wait: z.boolean().optional(),
+  }),
+]);
 
 /**
  * Runs a change on a host and records it whatever happens: a call that fails or times out
@@ -196,14 +241,19 @@ export const deployStack = async (
   return audited(
     db,
     actor,
-    "stack.deploy",
+    params.restore ? "stack.restore" : "stack.deploy",
     `${host.name}/${params.stack}`,
-    () => hub.call(agentId, "deploy", params) as Promise<DeployResult>,
+    () =>
+      hub.call(agentId, "deploy", {
+        ...params,
+        by: actor.userId,
+      }) as Promise<DeployResult>,
     (res) => ({
       deployId: res.id,
       outcome: res.outcome,
       ...(res.reason ? { reason: res.reason } : {}),
       ...(params.skipSnapshot ? { skipSnapshot: true } : {}),
+      ...(params.restore ? { restore: params.restore } : {}),
     })
   );
 };
@@ -224,6 +274,138 @@ export const deployStatus = async (
     { stack },
     INVENTORY_TIMEOUT_MS
   )) as DeployStatus;
+};
+
+/**
+ * The host's record of a stack's deploys, newest first. Failure reasons can quote container
+ * output, so this needs the right to read logs. Only this workspace's members are named.
+ */
+export const stackHistory = async (
+  db: Db,
+  hub: Hub,
+  actor: Actor,
+  input: unknown
+): Promise<HistoryEntry[]> => {
+  requirePermission(actor, { stack: ["logs"] });
+  const { agentId, stack } = target.parse(input);
+  await ownedAgent(db, actor, agentId);
+  const { deploys } = (await hub.call(agentId, "history", { stack })) as {
+    deploys: HistoryEntry[];
+  };
+  const ids = [...new Set(deploys.flatMap((d) => (d.by ? [d.by] : [])))];
+  const rows = ids.length
+    ? await db
+        .select({ id: user.id, name: user.name })
+        .from(member)
+        .innerJoin(user, eq(user.id, member.userId))
+        .where(
+          and(eq(member.organizationId, actor.orgId), inArray(user.id, ids))
+        )
+    : [];
+  const names = new Map(rows.map((r) => [r.id, r.name]));
+  return deploys.map((d) =>
+    d.by ? { ...d, by: names.get(d.by) ?? "a former member" } : d
+  );
+};
+
+/** engine/internal/stack/update.go */
+export interface UpdatePolicy {
+  auto: boolean;
+  /** Minimum time the host must have known an image before installing it, e.g. "24h". */
+  minAge: string;
+  /** "03:00-05:00", UTC. */
+  window: string;
+}
+export interface Updates {
+  checked: string;
+  error?: string;
+  held: string[];
+  last?: {
+    at: string;
+    deploy?: string;
+    detail?: string;
+    outcome: "nothing" | "skipped" | "deployed" | "rolled-back" | "failed";
+  };
+  policy: UpdatePolicy;
+  updates: {
+    current: string;
+    held: boolean;
+    image: string;
+    latest: string;
+    service: string;
+    since: string;
+  }[];
+}
+
+export const pullInput = target.extend({
+  services: z.array(z.string().regex(/^[\w.-]+$/u)).min(1),
+});
+export const policyInput = target.extend({
+  policy: z.object({
+    auto: z.boolean(),
+    minAge: z.string().regex(/^\d+[hm]$/u, "Use hours or minutes, e.g. 24h"),
+    window: z
+      .string()
+      .regex(/^\d{2}:\d{2}-\d{2}:\d{2}$/u, "Use HH:MM-HH:MM, in UTC"),
+  }),
+});
+
+/** Newer images under the tags a stack uses, as the host last found them; check asks the registries. */
+export const stackUpdates = async (
+  db: Db,
+  hub: Hub,
+  actor: Actor,
+  input: unknown,
+  check = false
+) => {
+  requirePermission(actor, { stack: [check ? "deploy" : "read"] });
+  const { agentId, stack } = target.parse(input);
+  await ownedAgent(db, actor, agentId);
+  return (await hub.call(
+    agentId,
+    check ? "updates.check" : "updates",
+    { stack },
+    check ? undefined : INVENTORY_TIMEOUT_MS
+  )) as Updates;
+};
+
+/** Downloads newer images. Nothing restarts until the stack is deployed. */
+export const pullUpdates = async (
+  db: Db,
+  hub: Hub,
+  actor: Actor,
+  input: unknown
+) => {
+  requirePermission(actor, { stack: ["deploy"] });
+  const { agentId, ...params } = pullInput.parse(input);
+  const host = await ownedAgent(db, actor, agentId);
+  return audited(
+    db,
+    actor,
+    "stack.pull",
+    `${host.name}/${params.stack}`,
+    () => hub.call(agentId, "updates.pull", params) as Promise<Updates>,
+    () => ({ services: params.services })
+  );
+};
+
+export const setUpdatePolicy = async (
+  db: Db,
+  hub: Hub,
+  actor: Actor,
+  input: unknown
+) => {
+  requirePermission(actor, { stack: ["deploy"] });
+  const { agentId, ...params } = policyInput.parse(input);
+  const host = await ownedAgent(db, actor, agentId);
+  return audited(
+    db,
+    actor,
+    "stack.auto-update",
+    `${host.name}/${params.stack}`,
+    () => hub.call(agentId, "updates.policy", params) as Promise<Updates>,
+    () => ({ ...params.policy })
+  );
 };
 
 export const stackAction = async (
@@ -269,9 +451,19 @@ export const streamTicket = async (
   actor: Actor,
   input: unknown
 ) => {
-  const { agentId, container, method } = streamInput.parse(input);
-  requirePermission(actor, { stack: [method] });
-  const host = await ownedAgent(db, actor, agentId);
+  const req = streamInput.parse(input);
+  // A deploy's output can quote containers, like their logs. Resource use is no secret from
+  // anyone who sees what runs.
+  const needed = { deploy: "logs", exec: "exec", logs: "logs", stats: "read" };
+  requirePermission(actor, {
+    stack: [needed[req.method] as "exec" | "logs" | "read"],
+  });
+  const host = await ownedAgent(db, actor, req.agentId);
+  if (req.method === "deploy") {
+    const { agentId, method, ...params } = req;
+    return hub.ticket(agentId, method, params);
+  }
+  const { agentId, container, method } = req;
   const ticket = await hub.ticket(agentId, method, {
     container,
     // Always sent; the viewer decides whether to show them.

@@ -4,6 +4,7 @@
 package hub
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -11,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -24,6 +26,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
+	"github.com/BioHazard786/warpdock/engine/internal/notify"
 	"github.com/BioHazard786/warpdock/engine/internal/proto"
 	"github.com/BioHazard786/warpdock/engine/internal/store"
 )
@@ -40,10 +43,14 @@ type Hub struct {
 	CallTimeout time.Duration // overrides the per-method timeouts (tests)
 	StreamWait  time.Duration // how long an agent has to dial a stream back; default 10s
 	TicketTTL   time.Duration // default 30s
+	// Notify delivers events to the workspace's channels; nil stores them without sending.
+	Notify       *notify.Sender
+	OfflineAfter time.Duration // a host gone this long is reported offline; default 2m
 
 	store  *store.Store
 	key    string
 	origin string
+	public string // the dashboard's URL, for links in alerts
 	log    *slog.Logger
 	seq    atomic.Uint64
 
@@ -51,6 +58,7 @@ type Hub struct {
 	conns   map[string]*conn
 	tickets map[string]ticket
 	streams map[string]*waiting
+	offline map[string]bool // agents reported offline, to report them back
 }
 
 type conn struct {
@@ -83,9 +91,9 @@ func New(s *store.Store, internalKey, publicURL string, log *slog.Logger) *Hub {
 		origin = u.Scheme + "://" + u.Host
 	}
 	return &Hub{
-		TouchEvery: proto.PingEvery, StreamWait: 10 * time.Second, TicketTTL: 30 * time.Second,
-		store: s, key: internalKey, origin: origin, log: log,
-		conns: map[string]*conn{}, tickets: map[string]ticket{}, streams: map[string]*waiting{},
+		TouchEvery: proto.PingEvery, StreamWait: 10 * time.Second, TicketTTL: 30 * time.Second, OfflineAfter: 2 * time.Minute,
+		store: s, key: internalKey, origin: origin, public: strings.TrimRight(publicURL, "/"), log: log,
+		conns: map[string]*conn{}, tickets: map[string]ticket{}, streams: map[string]*waiting{}, offline: map[string]bool{},
 	}
 }
 
@@ -97,6 +105,7 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("GET /internal/agents", h.internal(h.listAgents))
 	mux.HandleFunc("POST /internal/agents/{id}/call", h.internal(h.call))
 	mux.HandleFunc("POST /internal/streams", h.internal(h.newTicket))
+	mux.HandleFunc("POST /internal/channels/{id}/test", h.internal(h.testChannel))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
 	return mux
 }
@@ -176,16 +185,27 @@ func (h *Hub) agentSocket(w http.ResponseWriter, r *http.Request) {
 	h.mu.Unlock()
 	defer func() {
 		h.mu.Lock()
-		if h.conns[a.ID] == c {
+		gone := h.conns[a.ID] == c // not replaced by a newer connection
+		if gone {
 			delete(h.conns, a.ID)
 		}
 		h.mu.Unlock()
 		ws.CloseNow()
 		close(c.done)
 		h.log.Info("agent disconnected", "agent", a.Name)
+		if gone {
+			time.AfterFunc(h.OfflineAfter, func() { h.checkOffline(a) })
+		}
 	}()
 	if !h.touch(a.ID) {
 		return
+	}
+	h.mu.Lock()
+	back := h.offline[a.ID]
+	delete(h.offline, a.ID)
+	h.mu.Unlock()
+	if back {
+		h.hostEvent(a, "host.online", a.Name+" is back online")
 	}
 	h.log.Info("agent connected", "agent", a.Name, "host", c.hello.Hostname, "version", c.hello.Version)
 	go h.keepalive(c)
@@ -196,6 +216,10 @@ func (h *Hub) agentSocket(w http.ResponseWriter, r *http.Request) {
 		cancel()
 		if err != nil {
 			return
+		}
+		if f.Type == "event" && f.Event != nil {
+			h.event(c, *f.Event)
+			continue
 		}
 		if f.Type != "reply" {
 			continue
@@ -208,6 +232,108 @@ func (h *Hub) agentSocket(w http.ResponseWriter, r *http.Request) {
 			ch <- f // buffered; never blocks
 		}
 	}
+}
+
+// event stores what an agent reports, acknowledges it, and sends it on once. Without an ack the
+// agent sends it again later, so a failed write is never acknowledged.
+func (h *Hub) event(c *conn, e proto.Event) {
+	if e.ID == "" || len(e.ID) > 64 || strings.ContainsRune(e.ID, '/') {
+		return
+	}
+	added, err := h.store.AddEvent(context.Background(), c.agent, e)
+	if err != nil {
+		h.log.Error("storing an event", "agent", c.agent.Name, "kind", e.Kind, "error", err)
+		return
+	}
+	c.send(proto.Frame{Type: "ack", ID: e.ID})
+	if added {
+		go h.deliver(c.agent, e)
+	}
+}
+
+// checkOffline reports an agent that has not come back, once, unless it was removed.
+func (h *Hub) checkOffline(a store.Agent) {
+	h.mu.Lock()
+	skip := h.conns[a.ID] != nil || h.offline[a.ID]
+	if !skip {
+		h.offline[a.ID] = true
+	}
+	h.mu.Unlock()
+	if !skip && h.store.AgentExists(context.Background(), a.ID) {
+		h.hostEvent(a, "host.offline", fmt.Sprintf("%s is offline: its agent has not reconnected for %s", a.Name, h.OfflineAfter))
+	}
+}
+
+func (h *Hub) hostEvent(a store.Agent, kind, text string) {
+	now := time.Now().UTC()
+	e := proto.Event{ID: "hub-" + strconv.FormatInt(now.UnixMilli(), 10) + "-" + kind, Kind: kind, Text: text, At: now}
+	if added, err := h.store.AddEvent(context.Background(), a, e); err != nil {
+		h.log.Error("storing an event", "agent", a.Name, "kind", kind, "error", err)
+	} else if added {
+		h.deliver(a, e)
+	}
+}
+
+var labels = map[string]string{
+	"deploy.rolled-back": "deploy rolled back", "deploy.stuck": "rollback failed",
+	"update.deployed": "updated", "update.rolled-back": "update rolled back", "update.skipped": "update skipped", "update.failed": "update failed",
+	"container.unhealthy": "container unhealthy", "container.crashing": "container keeps restarting",
+	"host.offline": "host offline", "host.online": "host back online",
+}
+
+// deliver sends an event to every channel of the agent's workspace, retrying each a few times.
+func (h *Hub) deliver(a store.Agent, e proto.Event) {
+	if h.Notify == nil {
+		return
+	}
+	chs, err := h.store.Channels(context.Background(), a.OrgID)
+	if err != nil {
+		h.log.Error("reading alert channels", "error", err)
+		return
+	}
+	where, link := a.Name, h.public+"/agents"
+	if e.Stack != "" {
+		where += "/" + e.Stack
+		link = h.public + "/stacks/" + url.PathEscape(a.ID) + "/" + url.PathEscape(e.Stack) + "?tab=history"
+	}
+	m := notify.Message{Kind: e.Kind, Title: where + ": " + cmp.Or(labels[e.Kind], e.Kind), Body: e.Text, Host: a.Name, Stack: e.Stack, URL: link, Timestamp: e.At}
+	for _, ch := range chs {
+		go func() {
+			for i, wait := range []time.Duration{0, 10 * time.Second, time.Minute} {
+				time.Sleep(wait)
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				err := h.Notify.Send(ctx, notify.Channel{Type: ch.Type, Config: ch.Config, Secret: ch.Secret}, m)
+				cancel()
+				if err == nil {
+					return
+				}
+				h.log.Warn("sending an alert", "channel", ch.Name, "attempt", i+1, "error", err)
+			}
+		}()
+	}
+}
+
+// testChannel sends a test alert to one channel; the web app checks it belongs to the caller.
+func (h *Hub) testChannel(w http.ResponseWriter, r *http.Request) {
+	ch, err := h.store.Channel(r.Context(), r.PathValue("id"))
+	if errors.Is(err, sql.ErrNoRows) {
+		fail(w, http.StatusNotFound, "no such channel")
+		return
+	}
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if h.Notify == nil {
+		fail(w, http.StatusServiceUnavailable, "this hub does not send alerts")
+		return
+	}
+	m := notify.Message{Kind: "test", Title: "Warpdock test alert", Body: "Alerts from your hosts arrive here.", URL: h.public, Timestamp: time.Now().UTC()}
+	if err := h.Notify.Send(r.Context(), notify.Channel{Type: ch.Type, Config: ch.Config, Secret: ch.Secret}, m); err != nil {
+		fail(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, struct{}{})
 }
 
 // keepalive pings the agent and records last_seen_at; it closes the connection once the agent
@@ -298,8 +424,10 @@ func (h *Hub) timeout(method string) time.Duration {
 	switch {
 	case h.CallTimeout > 0:
 		return h.CallTimeout
-	case method == "deploy":
+	case method == "deploy" || method == "updates.pull":
 		return 30 * time.Minute
+	case method == "updates.check":
+		return 5 * time.Minute // one registry lookup per image
 	case method == "plan":
 		return 10 * time.Minute // may resolve images in registries
 	case method == "action" || method == "container":
@@ -355,8 +483,8 @@ func (h *Hub) newTicket(w http.ResponseWriter, r *http.Request) {
 		Method string          `json:"method"`
 		Params json.RawMessage `json:"params"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil || (req.Method != "logs" && req.Method != "exec") {
-		fail(w, http.StatusBadRequest, "expected {agent, method: logs|exec, params}")
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil || !slices.Contains([]string{"logs", "exec", "deploy", "stats"}, req.Method) {
+		fail(w, http.StatusBadRequest, "expected {agent, method: logs|exec|deploy|stats, params}")
 		return
 	}
 	if h.conn(req.Agent) == nil {

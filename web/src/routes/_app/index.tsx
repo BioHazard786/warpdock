@@ -1,4 +1,5 @@
 import {
+  IconDownload,
   IconLock,
   IconMoodEmpty,
   IconMoodSad,
@@ -166,6 +167,14 @@ const StacksPage = () => {
                     <ItemTitle>
                       <StatusDot status={stackStatus(s.containers)} />
                       {s.name}
+                      {s.updates ? (
+                        <Badge variant="outline">
+                          <IconDownload data-icon="inline-start" />
+                          {s.updates === 1
+                            ? "1 update"
+                            : `${s.updates} updates`}
+                        </Badge>
+                      ) : null}
                       {s.managed ? null : (
                         <Badge variant="secondary">
                           <IconLock data-icon="inline-start" />

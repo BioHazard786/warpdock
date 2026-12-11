@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/BioHazard786/warpdock/engine/internal/hub"
+	"github.com/BioHazard786/warpdock/engine/internal/notify"
 	"github.com/BioHazard786/warpdock/engine/internal/proto"
+	"github.com/BioHazard786/warpdock/engine/internal/secrets"
 	"github.com/BioHazard786/warpdock/engine/internal/store"
 )
 
@@ -65,6 +67,11 @@ func run(log *slog.Logger, port string) error {
 		}
 	}
 	h := hub.New(s, key, public, log)
+	// Channel secrets are sealed by the web app with a key derived from the internal key.
+	h.Notify = &notify.Sender{Secrets: secrets.New(key), SMTP: notify.SMTPConfig{
+		Host: os.Getenv("WARPDOCK_SMTP_HOST"), Port: os.Getenv("WARPDOCK_SMTP_PORT"), Username: os.Getenv("WARPDOCK_SMTP_USERNAME"),
+		Password: os.Getenv("WARPDOCK_SMTP_PASSWORD"), From: os.Getenv("WARPDOCK_SMTP_FROM"),
+	}}
 	srv := &http.Server{Addr: ":" + port, Handler: h.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	srv.RegisterOnShutdown(h.Close)
 	drained := make(chan struct{})

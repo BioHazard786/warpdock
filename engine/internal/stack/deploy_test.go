@@ -54,7 +54,7 @@ func newManagerWith(t *testing.T, pol *policy.File) *Manager {
 	t.Cleanup(func() {
 		for _, s := range []string{"wd-app", "wd-bad", "wd-drift", "wd-sick", "wd-crash"} {
 			if c, err := g.Client(s); err == nil {
-				if svc, _, err := newCompose(c); err == nil {
+				if svc, _, err := newCompose(c, nil); err == nil {
 					svc.Down(context.Background(), s, api.DownOptions{Volumes: true, RemoveOrphans: true})
 				}
 			}
@@ -138,6 +138,7 @@ func TestDeployAndRollback(t *testing.T) {
 		t.Fatalf("unchanged stack: %+v %v", p, err)
 	}
 
+	os.WriteFile(filepath.Join(m.StacksDir, "wd-app", "notes.txt"), []byte("kept"), 0o644)
 	p, err = m.Plan(ctx, "wd-app", proposal(v2))
 	if err != nil {
 		t.Fatal(err)
@@ -162,6 +163,15 @@ func TestDeployAndRollback(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(m.DataDir, "journal", "wd-app.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Error("journal left behind")
+	}
+
+	h, err := m.History("wd-app")
+	if err != nil || len(h) != 2 || h[0].Outcome != "rolled-back" || !h[0].Data || len(h[0].Changes) != 1 ||
+		h[1].Outcome != "deployed" || h[1].Data || h[1].Changes[0].Kind != "added" {
+		t.Fatalf("history: %v %+v", err, h)
+	}
+	if b, _ := os.ReadFile(filepath.Join(m.DataDir, "snapshots", "wd-app", h[0].ID, "files", "notes.txt")); string(b) != "kept" {
+		t.Error("the stack's other files were not kept with the snapshot")
 	}
 }
 
@@ -309,5 +319,48 @@ func TestInventoryAndActions(t *testing.T) {
 	}
 	if out := sh(t, "ps", "-aq", "--filter", "label=com.docker.compose.project=wd-app"); out != "" {
 		t.Error("down left containers")
+	}
+}
+
+// The deploy log tells what happened, and never an environment value.
+func TestDeployLog(t *testing.T) {
+	m := newManager(t)
+	files := map[string][]byte{
+		"compose.yaml": []byte("services:\n  app:\n    image: busybox:1.37\n    command: [sleep, '600']\n    environment: [SECRET]\n"),
+		".env":         []byte("SECRET=hunter2\n"),
+	}
+	ctx := context.Background()
+	p, err := m.Plan(ctx, "wd-app", files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := m.Deploy(ctx, "wd-app", files, p.Hash, DeployOptions{}); err != nil || r.Outcome != "deployed" {
+		t.Fatalf("%+v %v", r, err)
+	}
+	path, live, err := m.DeployLog("wd-app", "")
+	if err != nil || live() {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	for _, want := range []string{"Writing .env", "Writing compose.yaml", "Health gate", "Deployed."} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("no %q in\n%s", want, b)
+		}
+	}
+	if strings.Contains(string(b), "hunter2") {
+		t.Errorf("a secret reached the log:\n%s", b)
+	}
+	// A deploy that fails before it changed anything (here, saving the old copy of a "file" that is
+	// a directory) leaves nothing behind: a leftover would take the place of a kept snapshot.
+	os.Mkdir(filepath.Join(m.StacksDir, "wd-app", "sub"), 0o755)
+	files["sub"] = []byte("x")
+	if p, err = m.Plan(ctx, "wd-app", files); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Deploy(ctx, "wd-app", files, p.Hash, DeployOptions{}); err == nil {
+		t.Fatal("deployed over a directory")
+	}
+	if dirs, _ := os.ReadDir(filepath.Join(m.DataDir, "snapshots", "wd-app")); len(dirs) != 1 {
+		t.Errorf("snapshots left behind: %v", dirs)
 	}
 }

@@ -18,6 +18,12 @@ import (
 	"github.com/moby/moby/client"
 
 	"github.com/BioHazard786/warpdock/engine/internal/policy"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 // fakeDocker answers lookups from fixed data and records every other request it receives.
@@ -28,7 +34,8 @@ type fakeDocker struct {
 	inspect  map[string]container.InspectResponse
 	volumes  map[string]map[string]string // name -> labels
 	networks map[string]map[string]string
-	execs    map[string]string // exec id -> container
+	execs    map[string]string   // exec id -> container
+	images   map[string][]string // image ID -> its repo tags and digests
 }
 
 var version = regexp.MustCompile(`^/v1\.\d+`)
@@ -55,6 +62,12 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			var out []container.Summary
 			for name, c := range f.inspect {
 				s := container.Summary{ID: c.ID, Names: []string{"/" + name}}
+				if s.ID == "" {
+					s.ID = name
+				}
+				if c.Config != nil {
+					s.Labels = c.Config.Labels
+				}
 				for _, m := range c.Mounts {
 					s.Mounts = append(s.Mounts, m)
 				}
@@ -70,6 +83,14 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			json.NewEncoder(w).Encode(map[string]any{"Name": seg[1], "Labels": labels})
+			return
+		case len(seg) == 3 && seg[0] == "images" && seg[2] == "json":
+			refs, ok := f.images[seg[1]]
+			if !ok {
+				notFound()
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"Id": seg[1], "RepoTags": refs})
 			return
 		case len(seg) == 3 && seg[0] == "exec" && seg[2] == "json":
 			json.NewEncoder(w).Encode(map[string]any{"ID": seg[1], "ContainerID": f.execs[seg[1]]})
@@ -118,7 +139,11 @@ func setup(t *testing.T, policyYAML string) (*Guard, *fakeDocker, string) {
 		inspect: map[string]container.InspectResponse{
 			"app-web-1":   {Config: &container.Config{Labels: labels("app")}, HostConfig: &container.HostConfig{}},
 			"app-priv-1":  {Config: &container.Config{Labels: labels("app")}, HostConfig: &container.HostConfig{Privileged: true}},
-			"other-web-1": {Config: &container.Config{Labels: labels("other")}, HostConfig: &container.HostConfig{}},
+			"other-web-1": {Config: &container.Config{Labels: labels("other"), Image: "nginx:latest"}, HostConfig: &container.HostConfig{}},
+		},
+		images: map[string][]string{
+			busyboxID: {"busybox:1.36", "busybox@sha256:" + strings.Repeat("c", 64)},
+			nginxID:   {"nginx@sha256:" + strings.Repeat("d", 64)},
 		},
 		volumes:  map[string]map[string]string{"app_data": labels("app"), "other_data": labels("other")},
 		networks: map[string]map[string]string{"app_default": labels("app"), "other_default": labels("other")},
@@ -176,6 +201,7 @@ func TestEndpointsOutsideTheAllowlistNeverReachDocker(t *testing.T) {
 		{"POST", "/v1.57/swarm/init"},
 		{"POST", "/v1.57/plugins/pull"},
 		{"POST", "/v1.57/session"},
+		{"POST", "/v1.57/grpc"}, // Compose jobs
 		{"DELETE", "/v1.57/images/busybox"},
 		{"POST", "/v1.57/images/load"},
 		{"POST", "/v1.57/volumes/prune"},
@@ -301,6 +327,50 @@ func TestStacksOnlyTouchTheirOwnObjects(t *testing.T) {
 	}
 }
 
+var (
+	busyboxID = "sha256:" + strings.Repeat("a", 64)
+	nginxID   = "sha256:" + strings.Repeat("b", 64)
+)
+
+// A stack may point its own tag back at an image of the same repository, and remove unused
+// images by ID; nothing that changes what another stack runs.
+func TestImageTagAndRemove(t *testing.T) {
+	g, f, _ := setup(t, "")
+	for _, path := range []string{
+		"/v1.57/images/" + busyboxID + "/tag?repo=docker.io%2Flibrary%2Fbusybox&tag=1.37",
+		"/v1.57/images/" + busyboxID + "/tag?repo=busybox&tag=latest",
+	} {
+		if code, body := raw(g, "app", "POST", path, ""); code != http.StatusOK {
+			t.Errorf("%s: %d %s", path, code, body)
+		}
+	}
+	if code, body := raw(g, "app", "DELETE", "/v1.57/images/"+busyboxID+"?noprune=1", ""); code != http.StatusOK {
+		t.Errorf("remove: %d %s", code, body)
+	}
+	before := len(f.requests())
+	for _, c := range []struct{ stack, method, path string }{
+		{"app", "POST", "/v1.57/images/" + busyboxID + "/tag?repo=nginx&tag=latest"}, // another repository
+		{"app", "POST", "/v1.57/images/" + nginxID + "/tag?repo=nginx&tag=latest"},   // another stack runs nginx:latest
+		{"app", "POST", "/v1.57/images/" + nginxID + "/tag?repo=docker.io/library/nginx&tag=latest"},
+		{"app", "POST", "/v1.57/images/busybox:1.36/tag?repo=busybox&tag=1.37"}, // by name
+		{"app", "POST", "/v1.57/images/" + busyboxID + "/tag?repo=busybox"},     // no tag: latest
+		{"app", "POST", "/v1.57/images/" + busyboxID + "/tag?repo=busybox@sha256:x&tag=1"},
+		{"app", "POST", "/v1.57/images/sha256:" + strings.Repeat("e", 64) + "/tag?repo=busybox&tag=1"}, // unknown
+		{"", "POST", "/v1.57/images/" + busyboxID + "/tag?repo=busybox&tag=1.37"},
+		{"app", "DELETE", "/v1.57/images/" + busyboxID + "?force=1"},
+		{"app", "DELETE", "/v1.57/images/" + busyboxID + "?force=true"},
+		{"app", "DELETE", "/v1.57/images/sha256:abc"},
+		{"", "DELETE", "/v1.57/images/" + busyboxID},
+	} {
+		if code, body := raw(g, c.stack, c.method, c.path, ""); code != http.StatusForbidden {
+			t.Errorf("%q %s %s: %d %s", c.stack, c.method, c.path, code, body)
+		}
+	}
+	if got := f.requests()[before:]; len(got) != 0 {
+		t.Fatalf("reached Docker: %v", got)
+	}
+}
+
 func TestExec(t *testing.T) {
 	g, f, _ := setup(t, "stacks:\n  app:\n    privileged: true\n")
 	if code, body := raw(g, "app", "POST", "/v1.57/containers/app-web-1/exec", `{"Cmd":["sh"]}`); code != http.StatusOK {
@@ -391,5 +461,23 @@ func TestReadOnlyMode(t *testing.T) {
 	}
 	if len(f.requests()) != 0 {
 		t.Fatal(f.requests())
+	}
+}
+
+// Compose probes engine extensions over gRPC before every down; through the guard they must look
+// switched off (Unimplemented), not broken, or Compose warns about it each time.
+func TestEngineExtensionsLookSwitchedOff(t *testing.T) {
+	g, _, _ := setup(t, "")
+	conn, err := grpc.NewClient("passthrough:///docker",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return g.ln.dial(ctx, "app") }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	err = conn.Invoke(t.Context(), "/moby.jobs.v0.Jobs/List", &emptypb.Empty{}, &emptypb.Empty{})
+	if code := status.Code(err); code != codes.Unimplemented {
+		t.Fatalf("got %v (%v), want Unimplemented", code, err)
 	}
 }

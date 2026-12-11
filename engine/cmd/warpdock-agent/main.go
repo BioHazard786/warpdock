@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -90,17 +91,25 @@ func run(log *slog.Logger) error {
 	selfID, selfProject := selfContainer(ctx, look, hostname)
 	g.Self = selfID
 	self := env("WARPDOCK_SELF_STACK", selfProject)
-	m := &stack.Manager{Guard: g, StacksDir: stacksDir, DataDir: env("WARPDOCK_DATA_DIR", "/var/lib/warpdock"), Self: self, Window: window, Log: log}
+	dataDir := env("WARPDOCK_DATA_DIR", "/var/lib/warpdock")
+	m := &stack.Manager{Guard: g, StacksDir: stacksDir, DataDir: dataDir, Self: self, Window: window, Log: log}
+	// Events queue on disk until the hub has them, recovery's rollbacks included.
+	a := &agent.Agent{Outbox: filepath.Join(dataDir, "events"), Log: log}
+	m.Notify = a.Emit
 	if err := m.Recover(ctx); err != nil {
 		log.Error("recovering unfinished deploys", "error", err)
 	}
+	if !pol.ReadOnly() {
+		go m.RunUpdates(ctx, 10*time.Minute)
+	}
+	go m.Watch(ctx)
 	info := host.Info{Name: hostname}
 	if res, err := look.Info(ctx, client.InfoOptions{}); err == nil { // in a container the hostname is the container's
 		info = host.Info{Name: res.Info.Name, OS: res.Info.OperatingSystem, Arch: res.Info.Architecture}
 	}
 	log.Info("warpdock-agent starting", "version", proto.Version, "policy", policyPath, "mode", pol.Mode, "stacks", stacksDir, "self", self)
-	a := &agent.Agent{URL: hubURL, Token: token, Ops: m, Docker: look, Info: info, Host: &host.Reader{Disk: stacksDir}, Log: log,
-		Hello: proto.Hello{Version: proto.Version, Hostname: hostname, Docker: docker.Version, ReadOnly: pol.ReadOnly(), Self: self}}
+	a.URL, a.Token, a.Ops, a.Docker, a.Info, a.Host = hubURL, token, m, look, info, &host.Reader{Disk: stacksDir}
+	a.Hello = proto.Hello{Version: proto.Version, Hostname: hostname, Docker: docker.Version, ReadOnly: pol.ReadOnly(), Self: self}
 	a.Run(ctx)
 	return nil
 }

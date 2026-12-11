@@ -44,3 +44,42 @@ export const displayLine = (raw: string) => {
     time: stamp && clock.format(new Date(stamp)),
   };
 };
+
+export interface Merged {
+  key: string;
+  raw: string;
+  source: string;
+}
+
+/** Docker's stamp with its fraction padded, so stamps compare as text. */
+const sortKey = (raw: string) => {
+  const stamp = STAMP.exec(raw)?.groups?.stamp;
+  if (!stamp) {
+    return;
+  }
+  const [whole, fraction = ""] = stamp.slice(0, -1).split(".");
+  return `${whole}.${fraction.padEnd(9, "0")}`;
+};
+
+/**
+ * The newest lines of several logs in the order Docker received them. A line without a stamp
+ * stays with the one before it. Keys stay put as lines are added.
+ */
+export const mergeLogs = (logs: [source: string, log: Log][]): Merged[] => {
+  const all = logs.flatMap(([source, log]) => {
+    let at = "";
+    return log.lines.flatMap((raw, i) => {
+      if (!raw) {
+        return [];
+      }
+      at = sortKey(raw) ?? at;
+      return [{ at, key: `${source}:${log.first + i}`, raw, source }];
+    });
+  });
+  if (logs.length > 1) {
+    all.sort((a, b) => a.at.localeCompare(b.at));
+  }
+  return all
+    .slice(-MAX_LINES)
+    .map(({ key, raw, source }) => ({ key, raw, source }));
+};

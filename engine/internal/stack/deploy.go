@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/BioHazard786/warpdock/engine/internal/guard"
 	"github.com/BioHazard786/warpdock/engine/internal/policy"
+	"github.com/BioHazard786/warpdock/engine/internal/proto"
 )
 
 // A deploy runs plan → snapshot → apply → health gate, and rolls back on any failure. Each
@@ -36,8 +38,6 @@ const (
 	phaseApply    = "apply"
 	phaseGate     = "gate"
 	phaseRollback = "rollback"
-
-	keepSnapshots = 3
 )
 
 var (
@@ -52,15 +52,19 @@ type Manager struct {
 	Self      string        // the stack Warpdock itself runs in; never changed
 	Window    time.Duration // health gate after a deploy; default 60s
 	Log       *slog.Logger
+	Notify    func(proto.Event) // events people should hear about; may be nil
 
 	crashAt string // tests: stop right after this phase is journaled
 
 	mu   sync.Mutex
 	busy map[string]bool
+	live map[string]string // stack → the deploy running now
+	umu  sync.Mutex        // update state files
 }
 
 type Plan struct {
 	Stack      string       `json:"stack"`
+	Restore    *Restore     `json:"restore,omitempty"`
 	Hash       string       `json:"hash"` // Deploy refuses if this no longer matches
 	Changes    []Change     `json:"changes"`
 	Recreate   []string     `json:"recreate"` // services that get new containers
@@ -78,7 +82,19 @@ type SnapshotPlan struct {
 }
 
 type DeployOptions struct {
-	SkipSnapshot bool // no data snapshot: a rollback restores files and images only
+	SkipSnapshot bool     // no data snapshot: a rollback restores files and images only
+	By           string   // who asked, as the panel names them; shown in the history
+	Restore      *Restore // undo a deploy instead of deploying proposed files
+	// Update is an auto-update: service → the digest pulled for it, held if the deploy rolls back.
+	Update map[string]string
+}
+
+// Restore takes a stack back to how it was before one of its deploys: its files, the images it
+// ran then and, with Data, its volumes and directories. It is a deploy like any other: snapshot,
+// health gate and rollback included, so it can itself be undone.
+type Restore struct {
+	ID   string `json:"id"`
+	Data bool   `json:"data"` // replaces what the data holds now; that goes into the new snapshot
 }
 
 type Result struct {
@@ -93,12 +109,22 @@ type journal struct {
 	Phase   string            `json:"phase"`
 	Reason  string            `json:"reason,omitempty"`
 	Started time.Time         `json:"started"`
-	Files   map[string]bool   `json:"files"`  // file → existed before (old copy in the snapshot)
-	Images  map[string]string `json:"images"` // service → image ID it ran before
+	Files   map[string]bool   `json:"files"`   // file → existed before (old copy in the snapshot)
+	Images  map[string]string `json:"images"`  // service → image ID it ran before
+	Digests map[string]string `json:"digests"` // service → repo@sha256 of that image, to pull it again
 	Mounts  []Mount           `json:"mounts"`
 	Stop    []string          `json:"stop"`
 	Data    bool              `json:"data"` // the data snapshot is complete
 	Gate    []string          `json:"gate"`
+	Kept    []string          `json:"kept"` // the stack's other files, copied for the history only
+
+	Trigger string            `json:"trigger"`          // deploy, restore or update
+	Undid   string            `json:"undid,omitempty"`  // a restore: the deploy it undid
+	Pulled  map[string]string `json:"pulled,omitempty"` // an update: service → digest
+
+	prog    *progress // the deploy's log; nil once the agent restarted
+	By      string    `json:"by,omitempty"`
+	Changes []Change  `json:"changes"`
 }
 
 func (m *Manager) log() *slog.Logger {
@@ -119,6 +145,7 @@ type state struct {
 	cli        *command.DockerCli
 	cur, next  *types.Project // cur is nil for a stack without files yet
 	containers []container.Summary
+	orig       types.Services // a restore: the services before their images were pinned
 }
 
 func (m *Manager) open(ctx context.Context, stack string, proposed map[string][]byte) (*state, error) {
@@ -133,7 +160,7 @@ func (m *Manager) open(ctx context.Context, stack string, proposed map[string][]
 		return nil, err
 	}
 	st := &state{c: c}
-	if st.svc, st.cli, err = newCompose(c); err != nil {
+	if st.svc, st.cli, err = newCompose(c, nil); err != nil {
 		c.Close()
 		return nil, err
 	}
@@ -165,18 +192,97 @@ func (m *Manager) Plan(ctx context.Context, stack string, proposed map[string][]
 		return nil, err
 	}
 	defer st.c.Close()
-	return m.plan(ctx, stack, st, proposed == nil)
+	return m.plan(ctx, stack, st, proposed == nil, nil)
 }
 
-func (m *Manager) plan(ctx context.Context, stack string, st *state, drift bool) (*Plan, error) {
+// PlanRestore shows what restoring the stack to before one of its deploys would do.
+func (m *Manager) PlanRestore(ctx context.Context, stack string, r Restore) (*Plan, error) {
+	rs, err := m.restoring(stack, &r)
+	if err != nil {
+		return nil, err
+	}
+	st, err := m.open(ctx, stack, rs.files)
+	if err != nil {
+		return nil, err
+	}
+	defer st.c.Close()
+	return m.plan(ctx, stack, st, false, rs)
+}
+
+// restore is a Restore with what the history holds for it.
+type restore struct {
+	Restore
+	mf    *manifest
+	dir   string            // the snapshot of the deploy being undone
+	files map[string][]byte // its files; nil for those that deploy created
+}
+
+func (m *Manager) restoring(stack string, r *Restore) (*restore, error) {
+	if r == nil {
+		return nil, nil
+	}
+	if !policy.StackName.MatchString(stack) || !FileName(r.ID) {
+		return nil, fmt.Errorf("no deploy %q of stack %q", r.ID, stack)
+	}
+	dir := filepath.Join(m.DataDir, "snapshots", stack, r.ID)
+	mf, err := readManifest(dir)
+	if err != nil || mf.Stack != stack {
+		return nil, fmt.Errorf("deploy %s of %s is not in the history", r.ID, stack)
+	}
+	if mf.Outcome != "deployed" {
+		return nil, fmt.Errorf("deploy %s changed nothing (%s), so there is nothing to undo", r.ID, mf.Outcome)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "data")); r.Data && (err != nil || !mf.Data || len(mf.Mounts) == 0) {
+		return nil, fmt.Errorf("the data from before deploy %s is no longer kept; restore without data", r.ID)
+	}
+	rs := &restore{Restore: *r, mf: mf, dir: dir, files: map[string][]byte{}}
+	entries, err := os.ReadDir(filepath.Join(dir, "files"))
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, "files", e.Name()))
+		if err != nil {
+			return nil, err
+		}
+		rs.files[e.Name()] = b
+	}
+	for name, existed := range mf.Files {
+		if !existed {
+			rs.files[name] = nil
+		}
+	}
+	// With the files from before it the stack has no compose file: that deploy created the stack.
+	if !slices.ContainsFunc(composeFiles, func(name string) bool {
+		if b, ok := rs.files[name]; ok {
+			return b != nil
+		}
+		_, err := os.Stat(filepath.Join(m.StacksDir, stack, name))
+		return err == nil
+	}) {
+		return nil, fmt.Errorf("%w: there is no earlier version of %s to go back to; take it down instead", errFirstDeploy, stack)
+	}
+	return rs, nil
+}
+
+func (m *Manager) plan(ctx context.Context, stack string, st *state, drift bool, rs *restore) (*Plan, error) {
 	if st.next == nil {
 		return nil, fmt.Errorf("stack %s: %w", stack, errNoCompose)
+	}
+	if rs != nil {
+		st.orig = maps.Clone(st.next.Services)
+		if err := pin(ctx, st.c, st.next, rs.mf.Images, rs.mf.Digests, false); err != nil {
+			return nil, err
+		}
 	}
 	pc, err := newPlanClient(st.c, st.cli, m.Guard.Check(stack))
 	if err != nil {
 		return nil, err
 	}
-	dry, _, err := newCompose(pc)
+	dry, err := newDryCompose(pc)
 	if err != nil {
 		return nil, err
 	}
@@ -192,9 +298,43 @@ func (m *Manager) plan(ctx context.Context, stack string, st *state, drift bool)
 		}
 	}
 	slices.Sort(p.Remove)
-	p.Drift = drift && len(p.Recreate)+len(p.Remove) > 0
+
+	// The image each tag names on the host now. A tag that moved (a pull) is an update.
+	ids := map[string]string{}
+	for name, s := range st.next.Services {
+		if img, err := st.c.ImageInspect(ctx, s.Image); err == nil {
+			ids[name] = img.ID
+		} else if cerrdefs.IsNotFound(err) && s.PullPolicy == types.PullPolicyNever {
+			// Compose's dry run would let this pass.
+			return nil, fmt.Errorf("planning %s: service %s needs image %s, which is not on this host, and its pull_policy is never", stack, name, s.Image)
+		}
+	}
+	updated := map[string]bool{}
+	for _, c := range st.containers {
+		name := c.Labels[api.ServiceLabel]
+		if st.cur == nil || updated[name] || c.Labels[api.OneoffLabel] == "True" || ids[name] == "" || ids[name] == c.ImageID ||
+			st.cur.Services[name].Image != st.next.Services[name].Image {
+			continue
+		}
+		updated[name] = true
+		p.Changes = addDetail(p.Changes, name, fmt.Sprintf("image %s: new version %s → %s", st.next.Services[name].Image, shortID(c.ImageID), shortID(ids[name])))
+	}
+	p.Drift = drift && (len(p.Remove) > 0 || slices.ContainsFunc(p.Recreate, func(s string) bool { return !updated[s] }))
+	if rs != nil {
+		p.Restore = &rs.Restore
+		if rs.Data { // every container is recreated around the data put back
+			p.Recreate = slices.Sorted(maps.Keys(st.next.Services))
+		}
+	}
 	if p.Snapshot.Mounts, p.Snapshot.Stop, err = m.dataMounts(ctx, stack, st.containers, append(slices.Clone(p.Recreate), p.Remove...)); err != nil {
 		return nil, err
+	}
+	if rs != nil && rs.Data { // what gets replaced must be in the new snapshot first
+		for _, old := range rs.mf.Mounts {
+			if !slices.ContainsFunc(p.Snapshot.Mounts, func(mt Mount) bool { return mt.Kind == old.Kind && mt.Name == old.Name }) {
+				return nil, fmt.Errorf("%s %s is not mounted by the stack now, so it cannot be snapshotted before it is replaced; restore without data", old.Kind, old.Name)
+			}
+		}
 	}
 	p.Snapshot.Bytes, p.Snapshot.FreeBytes = size(ctx, st.c, p.Snapshot.Mounts), free(m.DataDir)
 
@@ -207,6 +347,12 @@ func (m *Manager) plan(ctx context.Context, stack string, st *state, drift bool)
 	cs := slices.SortedFunc(slices.Values(st.containers), func(a, b container.Summary) int { return strings.Compare(a.ID, b.ID) })
 	for _, c := range cs {
 		fmt.Fprintf(h, "%s %s\n", c.ID, c.ImageID)
+	}
+	for _, name := range slices.Sorted(maps.Keys(ids)) { // a tag that moves after planning changes the plan
+		fmt.Fprintf(h, "image %s %s\n", name, ids[name])
+	}
+	if rs != nil {
+		fmt.Fprintf(h, "restore %s %t\n", rs.ID, rs.Data)
 	}
 	p.Hash = hex.EncodeToString(h.Sum(nil))
 	// Empty lists, not null, for the web app.
@@ -253,12 +399,29 @@ func (m *Manager) Deploy(ctx context.Context, stack string, proposed map[string]
 	if _, err := os.Stat(m.journalPath(stack)); err == nil {
 		return nil, fmt.Errorf("stack %s has an unfinished deploy; Warpdock recovers it when it starts", stack)
 	}
+	rs, err := m.restoring(stack, opts.Restore)
+	if err != nil {
+		return nil, err
+	}
+	trigger := "deploy"
+	if opts.Update != nil {
+		trigger = "update"
+	}
+	if rs != nil {
+		if proposed != nil {
+			return nil, errors.New("a restore takes its files from the history, not from the request")
+		}
+		if rs.Data && opts.SkipSnapshot {
+			return nil, errors.New("restoring data replaces what the stack holds now, so it needs a snapshot of that first")
+		}
+		proposed, trigger = rs.files, "restore"
+	}
 	st, err := m.open(ctx, stack, proposed)
 	if err != nil {
 		return nil, err
 	}
 	defer st.c.Close()
-	p, err := m.plan(ctx, stack, st, false)
+	p, err := m.plan(ctx, stack, st, false, rs)
 	if err != nil {
 		return nil, err
 	}
@@ -271,23 +434,39 @@ func (m *Manager) Deploy(ctx context.Context, stack string, proposed map[string]
 	if !opts.SkipSnapshot && p.Snapshot.Bytes > p.Snapshot.FreeBytes {
 		return nil, fmt.Errorf("the snapshot needs %d bytes and %d are free; free some space or deploy without a snapshot", p.Snapshot.Bytes, p.Snapshot.FreeBytes)
 	}
-	if err := pullMissing(ctx, st, p.Recreate); err != nil {
+	j := &journal{ID: time.Now().UTC().Format("20060102T150405.000000"), Stack: stack, Phase: phaseSnapshot, Started: time.Now(),
+		Files: map[string]bool{}, Images: map[string]string{}, Digests: map[string]string{}, Gate: p.Recreate, Trigger: trigger, By: opts.By, Changes: p.Changes, Pulled: opts.Update}
+	if rs != nil {
+		j.Undid = rs.ID
+	}
+	dir := m.snapshotDir(j)
+	if err := os.MkdirAll(filepath.Join(dir, "files"), 0o700); err != nil {
+		return nil, err
+	}
+	j.prog = openProgress(dir)
+	defer j.prog.Close()
+	m.setLive(stack, j.ID)
+	defer m.setLive(stack, "")
+	journaled := false
+	defer func() {
+		if !journaled { // refused before anything changed: it is not history
+			os.RemoveAll(dir)
+		}
+	}()
+	if st.svc, _, err = newCompose(st.c, j.prog); err != nil {
+		return nil, err
+	}
+	if err := pullMissing(ctx, st, p.Recreate, j.prog); err != nil {
 		return nil, fmt.Errorf("pulling images (nothing was changed): %w", err)
 	}
 
 	// From here on the host changes: finish (or roll back) even if the caller goes away.
 	ctx = context.WithoutCancel(ctx)
-	j := &journal{ID: time.Now().UTC().Format("20060102T150405.000000"), Stack: stack, Phase: phaseSnapshot, Started: time.Now(),
-		Files: map[string]bool{}, Images: map[string]string{}, Gate: p.Recreate}
-	dir := m.snapshotDir(j)
 	root, err := os.OpenRoot(filepath.Join(m.StacksDir, stack))
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
-	if err := os.MkdirAll(filepath.Join(dir, "files"), 0o700); err != nil {
-		return nil, err
-	}
 	for name := range proposed {
 		b, err := root.ReadFile(name)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -302,11 +481,28 @@ func (m *Manager) Deploy(ctx context.Context, stack string, proposed map[string]
 			return nil, err
 		}
 	}
+	others, err := m.Files(stack)
+	if err != nil {
+		return nil, err
+	}
+	for name, b := range others {
+		if _, ok := proposed[name]; ok {
+			continue
+		}
+		if err := writeSync(filepath.Join(dir, "files", name), []byte(b)); err != nil {
+			return nil, err
+		}
+		j.Kept = append(j.Kept, name)
+	}
+	slices.Sort(j.Kept)
 	old := map[string]bool{}
 	for _, c := range st.containers {
 		old[c.ID] = true
 		if c.Labels[api.OneoffLabel] != "True" {
 			j.Images[c.Labels[api.ServiceLabel]] = c.ImageID
+			if img, err := st.c.ImageInspect(ctx, c.ImageID); err == nil && len(img.RepoDigests) > 0 {
+				j.Digests[c.Labels[api.ServiceLabel]] = img.RepoDigests[0]
+			}
 		}
 	}
 	if !opts.SkipSnapshot {
@@ -315,12 +511,14 @@ func (m *Manager) Deploy(ctx context.Context, stack string, proposed map[string]
 	if err := m.step(j, phaseSnapshot); err != nil {
 		return nil, err
 	}
+	journaled = true
 
 	if len(j.Mounts) > 0 {
+		j.prog.Printf("Stopping %s for the snapshot", strings.Join(j.Stop, ", "))
 		if err := stopServices(ctx, st.c, st.containers, j.Stop); err != nil {
 			return m.rollback(ctx, j, "stopping for the snapshot: "+err.Error())
 		}
-		if err := copyOut(ctx, st.c, j.Mounts, filepath.Join(dir, "data")); err != nil {
+		if err := copyOut(ctx, st.c, j.Mounts, filepath.Join(dir, "data"), j.prog); err != nil {
 			os.RemoveAll(filepath.Join(dir, "data")) // useless, and it may be what filled the disk
 			return m.rollback(ctx, j, "snapshot: "+err.Error())
 		}
@@ -330,27 +528,44 @@ func (m *Manager) Deploy(ctx context.Context, stack string, proposed map[string]
 		j.Data = false // nothing changed yet: just start the stack again
 		return m.abort(ctx, j, err)
 	}
-	for name, b := range proposed {
-		if err := writeFile(root, name, b); err != nil {
+	for name, orig := range st.orig { // a restore: the stack's own tags back on the images it ran then
+		if s := st.next.Services[name]; s.Image != orig.Image && retag(ctx, st.c, rs.mf.Images[name], orig.Image) {
+			st.next.Services[name] = orig
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(proposed)) {
+		if proposed[name] == nil {
+			j.prog.Printf("Removing %s", name)
+		} else {
+			j.prog.Printf("Writing %s", name)
+		}
+		if err := writeFile(root, name, proposed[name]); err != nil {
 			return m.rollback(ctx, j, "writing "+name+": "+err.Error())
 		}
 	}
-	if err := st.svc.Up(ctx, st.next, upOptions(st.next)); err != nil {
+	if rs != nil && rs.Data {
+		j.prog.Printf("Putting back the data from before deploy %s", rs.ID)
+		err = m.restoreData(ctx, st.c, st.svc, root, st.next, rs.mf.Mounts, rs.dir, j)
+	} else {
+		err = st.svc.Up(ctx, st.next, upOptions(st.next))
+	}
+	if err != nil {
 		return m.rollback(ctx, j, "deploy failed: "+err.Error())
 	}
 	if err := m.step(j, phaseGate); err != nil {
 		return m.abort(ctx, j, err)
 	}
-	if err := m.gate(ctx, st.c, stack, j.Gate, old); err != nil {
+	if err := m.gate(ctx, st.c, stack, j.Gate, old, j.prog); err != nil {
 		return m.rollback(ctx, j, err.Error())
 	}
-	m.finish(j)
+	j.prog.Printf("Deployed.")
+	m.finish(j, "deployed")
 	return &Result{ID: j.ID, Outcome: "deployed"}, nil
 }
 
 // pullMissing downloads images the host lacks while the old version still runs, so the downtime
 // of the snapshot has no download in it and a failed pull changes nothing.
-func pullMissing(ctx context.Context, st *state, services []string) error {
+func pullMissing(ctx context.Context, st *state, services []string, prog *progress) error {
 	var missing []string
 	for _, name := range services {
 		s := st.next.Services[name]
@@ -364,6 +579,7 @@ func pullMissing(ctx context.Context, st *state, services []string) error {
 	if len(missing) == 0 {
 		return nil
 	}
+	prog.Printf("Pulling the images of %s, while the stack keeps running", strings.Join(missing, ", "))
 	p, err := st.next.WithSelectedServices(missing, types.IgnoreDependencies)
 	if err != nil {
 		return err
@@ -420,37 +636,14 @@ func (m *Manager) snapshotDir(j *journal) string {
 	return filepath.Join(m.DataDir, "snapshots", j.Stack, j.ID)
 }
 
-// finish closes the journal and keeps the newest snapshots, with the failed data they hold.
-func (m *Manager) finish(j *journal) {
-	if err := os.Remove(m.journalPath(j.Stack)); err != nil {
-		m.log().Error("closing the deploy journal", "stack", j.Stack, "error", err)
-	}
-	dirs, _ := os.ReadDir(filepath.Join(m.DataDir, "snapshots", j.Stack))
-	if len(dirs) <= keepSnapshots {
-		return
-	}
-	root, err := os.OpenRoot(filepath.Join(m.StacksDir, j.Stack))
-	if err != nil {
-		m.log().Error("pruning old snapshots", "stack", j.Stack, "error", err)
-		return
-	}
-	defer root.Close()
-	for _, d := range dirs[:len(dirs)-keepSnapshots] {
-		dir := filepath.Join(m.DataDir, "snapshots", j.Stack, d.Name())
-		b, _ := os.ReadFile(filepath.Join(dir, "failed", asideList))
-		for rel := range strings.SplitSeq(string(b), "\x00") {
-			if rel == "" {
-				continue
-			}
-			if err := root.RemoveAll(rel); err != nil {
-				m.log().Warn("pruning a failed version's data", "stack", j.Stack, "path", rel, "error", err)
-			}
-		}
-		os.RemoveAll(dir)
-	}
-}
-
+// writeFile writes a stack's file; nil deletes it.
 func writeFile(root *os.Root, name string, b []byte) error {
+	if b == nil {
+		if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
 	mode := os.FileMode(0o644)
 	if strings.HasSuffix(name, ".env") {
 		mode = 0o600 // secrets; an existing file keeps its own mode
@@ -461,10 +654,13 @@ func writeFile(root *os.Root, name string, b []byte) error {
 // gate watches the new containers (those not in old) for the window: any unhealthy, restarting or
 // failed one fails the deploy. Containers with a healthcheck must turn healthy, and get their
 // start_period on top of the window; the rest must keep running.
-func (m *Manager) gate(ctx context.Context, c *client.Client, stack string, services []string, old map[string]bool) error {
+func (m *Manager) gate(ctx context.Context, c *client.Client, stack string, services []string, old map[string]bool, prog *progress) error {
 	window := m.Window
 	if window == 0 {
 		window = 60 * time.Second
+	}
+	if len(services) > 0 {
+		prog.Printf("Health gate: watching %s for %s", strings.Join(services, ", "), window)
 	}
 	deadline := time.Now().Add(window)
 	for {
@@ -503,6 +699,7 @@ func (m *Manager) gate(ctx context.Context, c *client.Client, stack string, serv
 			}
 		}
 		if allChecked && waiting == "" {
+			prog.Printf("Every new container is healthy")
 			return nil // every container proved itself healthy; no need to wait out the window
 		}
 		if time.Now().After(deadline.Add(grace)) {
@@ -541,10 +738,18 @@ func (m *Manager) rollback(ctx context.Context, j *journal, reason string) (*Res
 		m.log().Error("journaling a rollback", "stack", j.Stack, "error", err)
 	}
 	m.log().Warn("rolling back", "stack", j.Stack, "deploy", j.ID, "reason", reason)
+	if j.prog == nil { // recovering after a restart
+		j.prog = openProgress(m.snapshotDir(j))
+		defer j.prog.Close()
+	}
+	j.prog.Errorf("Rolling back: %s", reason)
 	if err := m.undo(ctx, j); err != nil {
+		j.prog.Errorf("The rollback failed, Warpdock retries when it starts: %s", err)
+		m.notify("deploy.stuck", j.Stack, j.ID, "Rolling back %s failed after %q; Warpdock retries when it starts: %s", j.Stack, reason, err)
 		return nil, fmt.Errorf("rolling back %s after %q: %w (Warpdock retries when it starts)", j.Stack, reason, err)
 	}
-	m.finish(j)
+	j.prog.Printf("Rolled back: the previous version is running again.")
+	m.finish(j, "rolled-back")
 	return &Result{ID: j.ID, Outcome: "rolled-back", Reason: reason}, nil
 }
 
@@ -561,7 +766,7 @@ func (m *Manager) undo(ctx context.Context, j *journal) error {
 		return err
 	}
 	defer c.Close()
-	svc, _, err := newCompose(c)
+	svc, _, err := newCompose(c, j.prog)
 	if err != nil {
 		return err
 	}
@@ -602,25 +807,70 @@ func (m *Manager) undo(ctx context.Context, j *journal) error {
 	if err != nil {
 		return err
 	}
-	// A tag that has moved since must not bring back a different image.
-	for name, id := range j.Images {
-		s, ok := prev.Services[name]
-		if !ok || id == "" {
-			continue
-		}
-		if img, err := c.ImageInspect(ctx, s.Image); err != nil || img.ID != id {
-			s.Image, s.PullPolicy = id, types.PullPolicyNever
-			prev.Services[name] = s
-		}
+	if err := pin(ctx, c, prev, j.Images, j.Digests, true); err != nil {
+		return err
 	}
 	if !j.Data {
 		return svc.Up(ctx, prev, upOptions(prev))
 	}
-	if err := svc.Down(ctx, j.Stack, api.DownOptions{Project: prev, RemoveOrphans: true}); err != nil {
+	return m.restoreData(ctx, c, svc, root, prev, j.Mounts, dir, j)
+}
+
+// pin makes each service run the image it ran then (images: service → image ID) rather than
+// whatever its tag names now. With retag, the tag is pointed back at that image where the guard
+// allows it (only this stack uses it), so containers keep their image name; otherwise they run it
+// by ID. One no longer on the host is pulled again by its digest.
+func pin(ctx context.Context, c *client.Client, p *types.Project, images, digests map[string]string, retagOK bool) error {
+	for name, id := range images {
+		s, ok := p.Services[name]
+		if !ok || id == "" {
+			continue
+		}
+		if img, err := c.ImageInspect(ctx, s.Image); err == nil && img.ID == id {
+			continue
+		}
+		if _, err := c.ImageInspect(ctx, id); err == nil {
+			if retagOK && retag(ctx, c, id, s.Image) {
+				continue
+			}
+			s.Image, s.PullPolicy = id, types.PullPolicyNever
+		} else if d := digests[name]; d != "" {
+			s.Image, s.PullPolicy = d, types.PullPolicyMissing
+		} else {
+			return fmt.Errorf("the image %s ran then (%s) is no longer on this host", name, shortID(id))
+		}
+		p.Services[name] = s
+	}
+	return nil
+}
+
+func shortID(id string) string {
+	s := strings.TrimPrefix(id, "sha256:")
+	return s[:min(12, len(s))]
+}
+
+// addDetail adds a line to a service's change, keeping changes in service order.
+func addDetail(cs []Change, service, d string) []Change {
+	for i := range cs {
+		if cs[i].Service == service {
+			cs[i].Details = append(cs[i].Details, d)
+			return cs
+		}
+	}
+	cs = append(cs, Change{Service: service, Kind: "changed", Details: []string{d}})
+	slices.SortFunc(cs, func(a, b Change) int { return strings.Compare(a.Service, b.Service) })
+	return cs
+}
+
+// restoreData puts the archives of a snapshot in dir back into the mounts they were taken from,
+// and starts p around them: down, volumes emptied and directories replaced, create, copy in, start.
+// A directory it replaces is set aside with j's snapshot, which holds a copy of it.
+func (m *Manager) restoreData(ctx context.Context, c *client.Client, svc api.Compose, root *os.Root, p *types.Project, mounts []Mount, dir string, j *journal) error {
+	if err := svc.Down(ctx, p.Name, api.DownOptions{Project: p, RemoveOrphans: true}); err != nil {
 		return err
 	}
 	restored := map[int]bool{}
-	for i, mt := range j.Mounts {
+	for i, mt := range mounts {
 		switch mt.Kind {
 		case "volume":
 			if _, err := c.VolumeRemove(ctx, mt.Name, client.VolumeRemoveOptions{Force: true}); err != nil && !strings.Contains(err.Error(), "no such volume") {
@@ -628,24 +878,30 @@ func (m *Manager) undo(ctx context.Context, j *journal) error {
 			}
 		case "bind":
 			rel, _ := filepath.Rel(root.Name(), mt.Name)
+			var err error
 			if restored[i], err = restoreFile(root, rel, archive(dir, i)); err != nil {
 				return fmt.Errorf("restoring %s: %w", mt.Name, err)
 			}
 			if restored[i] {
 				continue
 			}
+			// A rollback set the failed version's directory aside already. Renamed rather than deleted:
+			// that needs no rights over what the containers wrote in it.
+			if err := m.setAside(root, rel, "replaced", j); err != nil {
+				return err
+			}
 			if err := root.MkdirAll(rel, 0o755); err != nil {
 				return err
 			}
 		}
 	}
-	if err := svc.Create(ctx, prev, upOptions(prev).Create); err != nil {
+	if err := svc.Create(ctx, p, upOptions(p).Create); err != nil {
 		return err
 	}
-	if err := copyIn(ctx, c, j.Stack, j.Mounts, dir, restored); err != nil {
+	if err := copyIn(ctx, c, p.Name, mounts, dir, restored); err != nil {
 		return err
 	}
-	return svc.Start(ctx, j.Stack, api.StartOptions{Project: prev})
+	return svc.Start(ctx, p.Name, api.StartOptions{Project: p})
 }
 
 // keepFailed saves the data the failed version left: volumes as archives in the snapshot,
@@ -670,18 +926,11 @@ func (m *Manager) keepFailed(ctx context.Context, c *client.Client, root *os.Roo
 			}
 		case "bind":
 			rel, _ := filepath.Rel(root.Name(), mt.Name)
-			aside := filepath.Join(filepath.Dir(rel), "."+filepath.Base(rel)+".failed-"+j.ID)
-			if _, err := root.Lstat(aside); err == nil {
-				continue
+			if _, err := root.Lstat(filepath.Join(filepath.Dir(rel), "."+filepath.Base(rel)+".failed-"+j.ID)); err == nil {
+				continue // set aside by an earlier attempt
 			}
-			if _, err := root.Lstat(rel); errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			if err := root.Rename(rel, aside); err != nil {
+			if err := m.setAside(root, rel, "failed", j); err != nil {
 				return err
-			}
-			if err := appendAside(filepath.Join(failed, asideList), aside); err != nil {
-				m.log().Warn("the failed version's data will not be pruned", "path", aside, "error", err)
 			}
 		}
 	}
@@ -690,6 +939,33 @@ func (m *Manager) keepFailed(ctx context.Context, c *client.Client, root *os.Roo
 
 // asideList names the directories set aside for a failed version, so finish can prune them with its snapshot.
 const asideList = "aside"
+
+// setAside renames a stack directory to a hidden sibling, .<name>.<why>-<deploy>, and lists it in
+// j's snapshot so it is pruned along with it. A missing directory is left alone.
+func (m *Manager) setAside(root *os.Root, rel, why string, j *journal) error {
+	if _, err := root.Lstat(rel); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	aside := filepath.Join(filepath.Dir(rel), "."+filepath.Base(rel)+"."+why+"-"+j.ID)
+	for n := 2; ; n++ { // a repeated restore finds its earlier one in the way
+		if _, err := root.Lstat(aside); errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+		aside = filepath.Join(filepath.Dir(rel), fmt.Sprintf(".%s.%s-%s-%d", filepath.Base(rel), why, j.ID, n))
+	}
+	if err := root.Rename(rel, aside); err != nil {
+		return err
+	}
+	failed := filepath.Join(m.snapshotDir(j), "failed")
+	err := os.MkdirAll(failed, 0o700)
+	if err == nil {
+		err = appendAside(filepath.Join(failed, asideList), aside)
+	}
+	if err != nil {
+		m.log().Warn("data set aside will not be pruned", "path", aside, "error", err)
+	}
+	return nil
+}
 
 func appendAside(file, rel string) error {
 	f, err := os.OpenFile(file, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
@@ -753,6 +1029,6 @@ func (m *Manager) restart(ctx context.Context, j *journal) error {
 			return err
 		}
 	}
-	m.finish(j)
+	m.finish(j, "interrupted")
 	return nil
 }

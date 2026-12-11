@@ -13,13 +13,26 @@ const (
 )
 
 type Frame struct {
-	Type   string          `json:"type"` // hello, call, reply, stream, ping
+	Type   string          `json:"type"` // hello, call, reply, stream, ping, event, ack
 	ID     string          `json:"id,omitempty"`
 	Method string          `json:"method,omitempty"`
 	Params json.RawMessage `json:"params,omitempty"`
 	Result json.RawMessage `json:"result,omitempty"`
 	Error  string          `json:"error,omitempty"`
 	Hello  *Hello          `json:"hello,omitempty"`
+	Event  *Event          `json:"event,omitempty"`
+}
+
+// Event is something on a host people should hear about. The agent sends it as an "event" frame
+// until the hub answers "ack" with its ID, across reconnects.
+type Event struct {
+	ID        string    `json:"id"` // unique per agent: the hub stores each once
+	Kind      string    `json:"kind"`
+	Stack     string    `json:"stack,omitempty"`
+	Container string    `json:"container,omitempty"`
+	Deploy    string    `json:"deploy,omitempty"`
+	Text      string    `json:"text"` // one sentence for people
+	At        time.Time `json:"at"`
 }
 
 type Hello struct {

@@ -7,16 +7,19 @@ A Docker Compose manager for people who run servers for other people. The panel 
 - **Every host in one place.** An agent on each Docker host dials the panel, so hosts behind NAT need no open ports.
 - **Plan before you deploy.** Edit `compose.yaml` and `.env` in the browser, see what changes, which containers get recreated and how much data gets snapshotted.
 - **Undo, data included.** Each deploy snapshots the stack's volumes and bind directories, then watches the new containers. If one fails or turns unhealthy, the old files, images and data come back. Even if the agent crashes halfway.
+- **Undo later, too.** Every deploy is in the stack's history, and one that turns out bad an hour on can be undone, with its data if you ask.
+- **Updates that undo themselves.** The host notices newer images, and can install them in a night window by itself. A bad one rolls back and is never tried again.
+- **Alerts** on rollbacks, updates, unhealthy containers and offline hosts: Telegram, Discord, Slack, ntfy, webhooks or email.
 - **The panel can't take the host.** Only the agent touches Docker, through a guard that enforces a root-owned `policy.yaml` on the host. No privileged containers, host mounts or foreign volumes unless the host's admin wrote that line.
 - **Workspaces for clients.** Owners, admins, editors, viewers and read-only clients, invite-only, with two-factor and an audit log.
-- **Live logs** from any container, and **shells** into your stacks' containers, streamed through the panel.
+- **Live logs** from one container or the whole stack, searchable, with **shells**, deploy output and CPU, memory and network graphs, streamed through the panel.
 - **Picks up Dockge stacks** as they are: same `/opt/stacks` layout. Stacks started some other way show up read-only.
 
 ## Self-host
 
 ```bash
-git clone https://github.com/BioHazard786/warpdock.git && cd warpdock
-cp .env.example .env        # set the URL and two secrets; two more lines also deploy to this server
+curl -fsSL https://raw.githubusercontent.com/BioHazard786/warpdock/main/docker-compose.yml -o docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/BioHazard786/warpdock/main/.env.example -o .env    # set the URL and two secrets; two more lines also deploy to this server
 docker compose up -d
 ```
 

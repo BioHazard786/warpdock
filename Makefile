@@ -5,9 +5,10 @@ test: test-engine test-web
 test-engine:
 	cd engine && go vet ./... && go test -race ./...
 
-# Needs a Docker daemon; creates and removes throwaway containers (~3 min).
+# Needs a Docker daemon and network (it pulls busybox, hello-world, registry:2); creates and removes
+# throwaway containers and a local registry (~20 min).
 test-docker:
-	cd engine && go test -tags docker ./...
+	cd engine && go test -tags docker -timeout 40m ./...
 
 test-web:
 	cd web && bun run test && bunx tsc --noEmit
@@ -16,10 +17,12 @@ lint:
 	cd web && bunx ultracite check
 
 build:
-	docker compose build
+	docker build --target web -t ghcr.io/biohazard786/warpdock-web:dev .
+	docker build --target hub -t ghcr.io/biohazard786/warpdock-hub:dev .
+	docker build --target agent -t ghcr.io/biohazard786/warpdock-agent:dev .
 
-up:
-	docker compose up -d --build
+up: build
+	WARPDOCK_VERSION=dev docker compose up -d
 
 dev-web:
 	cd web && bun run dev

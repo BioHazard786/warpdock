@@ -9,6 +9,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 
+import { DeployOutput } from "@/components/deploy-output";
 import { IconAction } from "@/components/icon-action";
 import { PlanCard } from "@/components/plan-card";
 import { StatusDot } from "@/components/status";
@@ -33,7 +34,7 @@ import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { deployStatusQuery, stackFilesQuery } from "@/lib/queries";
 import { useStackMutation } from "@/lib/use-stack-mutation";
-import type { DeployStatus, Plan } from "@/server/domain/stacks";
+import type { DeployResult, DeployStatus, Plan } from "@/server/domain/stacks";
 import { deployStackFn, planStackFn } from "@/server/functions/stacks";
 
 // In the order the agent looks for them.
@@ -213,6 +214,33 @@ const CodeEditor = ({
   );
 };
 
+/** The output of the deploys started here, or of one already running (from elsewhere, or before a reload). */
+const Watched = ({
+  agentId,
+  running,
+  stack,
+  watching,
+}: {
+  agentId: string;
+  running: boolean;
+  stack: string;
+  watching: number;
+}) =>
+  watching > 0 || running ? (
+    <DeployOutput agentId={agentId} key={watching} stack={stack} wait />
+  ) : null;
+
+const deployToast = (res: DeployResult, skipSnapshot: boolean) =>
+  res.outcome === "deployed"
+    ? { title: "Deployed.", type: "success" }
+    : {
+        description: res.reason,
+        title: skipSnapshot
+          ? "Rolled back: the previous version is back, its data was not touched."
+          : "Rolled back: the previous version and its data are back.",
+        type: "error",
+      };
+
 /** Edit files, then plan; deploy sends the plan's hash so the host refuses if anything changed since. */
 export const StackEditor = ({
   agentId,
@@ -233,6 +261,8 @@ export const StackEditor = ({
   const [picked, setPicked] = useState<string>();
   const [plan, setPlan] = useState<Plan>();
   const [skipSnapshot, setSkipSnapshot] = useState(false);
+  // Counts the deploys watched from here; each gets a fresh output view.
+  const [watching, setWatching] = useState(0);
   const files = { ...saved, ...draft };
   const compose = COMPOSE_FILES.find((n) => n in files) ?? COMPOSE_FILES[0];
   const names = Object.keys({ [compose]: "", ...files }).toSorted();
@@ -259,6 +289,7 @@ export const StackEditor = ({
     setPlan(await planStackFn({ data: { agentId, files: changed, stack } }));
   });
   const deploy = useStackMutation(async (planHash: string) => {
+    setWatching((n) => n + 1);
     const res = await deployStackFn({
       data: { agentId, files: changed, planHash, skipSnapshot, stack },
     });
@@ -267,20 +298,14 @@ export const StackEditor = ({
       // Kept after a rollback, to fix and try again.
       setDraft({});
     }
-    await queryClient.invalidateQueries({
-      queryKey: ["stack-files", agentId, stack],
-    });
-    toast.add(
-      res.outcome === "deployed"
-        ? { title: "Deployed.", type: "success" }
-        : {
-            description: res.reason,
-            title: skipSnapshot
-              ? "Rolled back: the previous version is back, its data was not touched."
-              : "Rolled back: the previous version and its data are back.",
-            type: "error",
-          }
-    );
+    // What runs is read before the toast, so the header never says "Not deployed" under "Deployed.".
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["stacks"] }),
+      queryClient.invalidateQueries({
+        queryKey: ["stack-files", agentId, stack],
+      }),
+    ]);
+    toast.add(deployToast(res, skipSnapshot));
   });
 
   // A deploy started elsewhere, or before a reload, has finished: show what it left.
@@ -353,6 +378,12 @@ export const StackEditor = ({
               Plan
             </Button>
           </div>
+          <Watched
+            agentId={agentId}
+            running={running}
+            stack={stack}
+            watching={watching}
+          />
           {plan ? (
             <PlanCard
               busy={busy}

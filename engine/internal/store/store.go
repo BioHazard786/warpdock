@@ -10,6 +10,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/BioHazard786/warpdock/engine/internal/proto"
 )
 
 type Store struct{ DB *sql.DB }
@@ -44,6 +46,66 @@ func (s *Store) AgentByToken(ctx context.Context, token string) (Agent, error) {
 	err := s.DB.QueryRowContext(ctx, `SELECT id, organization_id, name FROM agents WHERE token_hash = ?`, TokenHash(token)).
 		Scan(&a.ID, &a.OrgID, &a.Name)
 	return a, err
+}
+
+// AgentExists reports whether the agent has not been removed in the dashboard.
+func (s *Store) AgentExists(ctx context.Context, id string) bool {
+	var one int
+	return s.DB.QueryRowContext(ctx, `SELECT 1 FROM agents WHERE id = ?`, id).Scan(&one) == nil
+}
+
+func orNull(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+// AddEvent stores an event of the agent once; false when it is already there (sent again).
+func (s *Store) AddEvent(ctx context.Context, a Agent, e proto.Event) (bool, error) {
+	res, err := s.DB.ExecContext(ctx, `INSERT OR IGNORE INTO events (id, organization_id, agent_id, kind, stack, container, deploy, text, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, a.ID+"/"+e.ID, a.OrgID, a.ID, e.Kind, orNull(e.Stack), orNull(e.Container), orNull(e.Deploy), e.Text, e.At.UnixMilli())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+type Channel struct {
+	ID, Name, Type string
+	Config         []byte
+	Secret         string
+}
+
+const channelColumns = `id, name, type, config, coalesce(secret, '')`
+
+func scanChannel(row interface{ Scan(...any) error }) (Channel, error) {
+	var c Channel
+	err := row.Scan(&c.ID, &c.Name, &c.Type, &c.Config, &c.Secret)
+	return c, err
+}
+
+// Channels lists where a workspace's alerts go.
+func (s *Store) Channels(ctx context.Context, org string) ([]Channel, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT `+channelColumns+` FROM channels WHERE organization_id = ? ORDER BY name`, org)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Channel
+	for rows.Next() {
+		c, err := scanChannel(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) Channel(ctx context.Context, id string) (Channel, error) {
+	return scanChannel(s.DB.QueryRowContext(ctx, `SELECT `+channelColumns+` FROM channels WHERE id = ?`, id))
 }
 
 // TouchAgent records that the agent is connected; false means it was deleted.

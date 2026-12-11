@@ -73,15 +73,18 @@ type StackInfo struct {
 	Managed    bool            `json:"managed"` // has a directory under the stacks root; the rest are read-only
 	WorkingDir string          `json:"workingDir,omitempty"`
 	Containers []ContainerInfo `json:"containers"`
+	Updates    int             `json:"updates,omitempty"` // newer images waiting, held ones aside
 }
 
 type ContainerInfo struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Service string `json:"service,omitempty"`
-	Image   string `json:"image"`
-	State   string `json:"state"`
-	Health  string `json:"health,omitempty"`
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Service string   `json:"service,omitempty"`
+	Image   string   `json:"image"`
+	State   string   `json:"state"`
+	Health  string   `json:"health,omitempty"`
+	Ports   []string `json:"ports,omitempty"` // published on the host
+	URLs    []string `json:"urls,omitempty"`  // routed to it by proxy labels
 }
 
 // managed reports whether Warpdock owns the stack: its compose file is under the stacks root.
@@ -115,7 +118,12 @@ func (m *Manager) Inventory(ctx context.Context) (*Inventory, error) {
 		if i, ok := index[name]; ok {
 			return i
 		}
-		inv.Stacks = append(inv.Stacks, StackInfo{Name: name, Managed: m.managed(name), WorkingDir: dir, Containers: []ContainerInfo{}})
+		managed := m.managed(name)
+		updates := 0
+		if managed {
+			updates = m.waiting(name)
+		}
+		inv.Stacks = append(inv.Stacks, StackInfo{Name: name, Managed: managed, WorkingDir: dir, Containers: []ContainerInfo{}, Updates: updates})
 		index[name] = len(inv.Stacks) - 1
 		return index[name]
 	}
@@ -126,7 +134,8 @@ func (m *Manager) Inventory(ctx context.Context) (*Inventory, error) {
 		}
 	}
 	for _, ct := range res.Items {
-		info := ContainerInfo{ID: ct.ID, Image: ct.Image, State: string(ct.State), Service: ct.Labels[api.ServiceLabel]}
+		info := ContainerInfo{ID: ct.ID, Image: ct.Image, State: string(ct.State), Service: ct.Labels[api.ServiceLabel],
+			Ports: published(ct.Ports), URLs: links(ct.Labels)}
 		if len(ct.Names) > 0 {
 			info.Name = strings.TrimPrefix(ct.Names[0], "/")
 		}
@@ -174,7 +183,7 @@ func (m *Manager) Action(ctx context.Context, stack, op string) error {
 		return err
 	}
 	defer c.Close()
-	svc, _, err := newCompose(c)
+	svc, _, err := newCompose(c, nil)
 	if err != nil {
 		return err
 	}

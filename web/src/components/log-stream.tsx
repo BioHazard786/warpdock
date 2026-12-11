@@ -2,9 +2,11 @@ import {
   IconArrowDown,
   IconClock,
   IconListNumbers,
+  IconSearch,
   IconTextWrap,
 } from "@tabler/icons-react";
 import { memo, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 
 import { IconAction } from "@/components/icon-action";
 import { Button } from "@/components/ui/button";
@@ -17,115 +19,200 @@ import {
   CodeBlockLine,
   CodeBlockTitle,
 } from "@/components/ui/code-block";
-import { appendLog, displayLine, EMPTY_LOG } from "@/lib/log-lines";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupInput,
+} from "@/components/ui/input-group";
+import { appendLog, displayLine, EMPTY_LOG, mergeLogs } from "@/lib/log-lines";
+import type { Log, Merged } from "@/lib/log-lines";
 import { errorOf, openStream } from "@/lib/stream";
 
 const NEAR_BOTTOM_PX = 24;
 const MAX_BUFFER = 1_000_000;
 
 // Memoised: thousands of lines stay put while new ones arrive.
-const LogLine = memo(({ raw, stamped }: { raw: string; stamped: boolean }) => {
-  const { iso, text, time } = displayLine(raw);
-  return (
-    <CodeBlockLine>
-      {stamped && time ? (
-        <time className="text-muted-foreground" dateTime={iso} title={iso}>
-          {time}{" "}
-        </time>
-      ) : null}
-      {text || (stamped ? null : "\n")}
-    </CodeBlockLine>
-  );
-});
+const LogLine = memo(
+  ({
+    raw,
+    source,
+    stamped,
+  }: {
+    raw: string;
+    source?: string;
+    stamped: boolean;
+  }) => {
+    const { iso, text, time } = displayLine(raw);
+    return (
+      <CodeBlockLine>
+        {stamped && time ? (
+          <time className="text-muted-foreground" dateTime={iso} title={iso}>
+            {time}{" "}
+          </time>
+        ) : null}
+        {source ? <b className="font-medium">{source} </b> : null}
+        {text || (stamped ? null : "\n")}
+      </CodeBlockLine>
+    );
+  }
+);
 LogLine.displayName = "LogLine";
 
-const copyText = (lines: string[], stamped: boolean) =>
+const copyText = (lines: Merged[], stamped: boolean, named: boolean) =>
   lines
-    .map((raw) => {
+    .map(({ raw, source }) => {
       const { iso, text } = displayLine(raw);
-      return stamped && iso ? `${iso} ${text}` : text;
+      return [stamped ? iso : "", named ? source : "", text]
+        .filter(Boolean)
+        .join(" ");
     })
     .join("\n");
 
-/** Follows a container's log through the hub (protocol §5); closes the socket on unmount. */
-export const LogStream = ({
-  agentId,
-  container,
-}: {
-  agentId: string;
-  container: string;
-}) => {
-  const [log, setLog] = useState(EMPTY_LOG);
-  const [error, setError] = useState<string>();
-  const [isNumbered, setIsNumbered] = useState(true);
-  const [isStamped, setIsStamped] = useState(true);
-  const [isWrapped, setIsWrapped] = useState(true);
-  // Off once the reader scrolls up, on again at the bottom.
-  const [isFollowing, setIsFollowing] = useState(true);
-  const box = useRef<HTMLPreElement>(null);
+/** Follows the logs of some containers through the hub (protocol §5); closes the sockets on unmount. */
+const useLogs = (agentId: string, containers: string[]) => {
+  const [logs, setLogs] = useState<Record<string, Log>>({});
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  // Container names cannot hold a newline.
+  const names = containers.join("\n");
 
   useEffect(() => {
-    let ws: WebSocket | undefined;
+    const sockets: WebSocket[] = [];
     const abort = new AbortController();
     const { signal } = abort;
-    let buffer = "";
+    const buffers = new Map<string, string>();
+    let size = 0;
     let frame = 0;
-    const decoder = new TextDecoder();
     // One render per frame, however many chunks arrive. Hidden tabs get no frames, hence MAX_BUFFER.
     const flush = () => {
       frame = 0;
-      const pending = buffer;
-      buffer = "";
-      setLog((old) => appendLog(old, pending));
+      size = 0;
+      const pending = [...buffers];
+      buffers.clear();
+      setLogs((old) => {
+        const next = { ...old };
+        for (const [name, chunk] of pending) {
+          next[name] = appendLog(next[name] ?? EMPTY_LOG, chunk);
+        }
+        return next;
+      });
     };
-    const push = (chunk: string) => {
-      buffer += chunk;
-      if (buffer.length > MAX_BUFFER) {
+    const push = (name: string, chunk: string) => {
+      buffers.set(name, (buffers.get(name) ?? "") + chunk);
+      size += chunk.length;
+      if (size > MAX_BUFFER) {
         cancelAnimationFrame(frame);
         flush();
         return;
       }
       frame ||= requestAnimationFrame(flush);
     };
-    const open = async () => {
-      ws = await openStream({ agentId, container, method: "logs" }, signal);
-      ws.addEventListener("close", (e) => {
-        if (!signal.aborted) {
-          setError((old) => old ?? (e.reason || "The stream ended."));
-        }
-      });
+    const fail = (name: string, message: string) => {
+      if (!signal.aborted) {
+        setErrors((old) => (old[name] ? old : { ...old, [name]: message }));
+      }
+    };
+    const open = async (name: string) => {
+      const ws = await openStream(
+        { agentId, container: name, method: "logs" },
+        signal
+      );
+      sockets.push(ws);
+      const decoder = new TextDecoder();
+      ws.addEventListener("close", (e) =>
+        fail(name, e.reason || "The stream ended.")
+      );
       ws.addEventListener("message", (e) => {
         if (typeof e.data === "string") {
-          setError(errorOf(e.data));
+          fail(name, errorOf(e.data));
           return;
         }
-        push(decoder.decode(e.data as ArrayBuffer, { stream: true }));
+        push(name, decoder.decode(e.data as ArrayBuffer, { stream: true }));
       });
     };
-    open().catch((error_: unknown) => {
-      if (!signal.aborted) {
-        setError(error_ instanceof Error ? error_.message : String(error_));
-      }
-    });
+    for (const name of names.split("\n")) {
+      open(name).catch((error: unknown) =>
+        fail(name, error instanceof Error ? error.message : String(error))
+      );
+    }
     return () => {
       abort.abort();
       cancelAnimationFrame(frame);
-      ws?.close();
+      for (const ws of sockets) {
+        ws.close();
+      }
     };
-  }, [agentId, container]);
+  }, [agentId, names]);
+
+  return { errors, logs };
+};
+
+export const LogStream = ({
+  agentId,
+  containers,
+  picker,
+  title,
+}: {
+  agentId: string;
+  containers: string[];
+  /** Shown in the header in place of the title, to switch containers. */
+  picker?: ReactNode;
+  title: string;
+}) => {
+  const { errors, logs } = useLogs(agentId, containers);
+  const [isNumbered, setIsNumbered] = useState(true);
+  const [isStamped, setIsStamped] = useState(true);
+  const [isWrapped, setIsWrapped] = useState(true);
+  const [query, setQuery] = useState("");
+  // Off once the reader scrolls up, on again at the bottom.
+  const [isFollowing, setIsFollowing] = useState(true);
+  const box = useRef<HTMLPreElement>(null);
+
+  const named = containers.length > 1;
+  const all = mergeLogs(containers.map((c) => [c, logs[c] ?? EMPTY_LOG]));
+  const needle = query.trim().toLowerCase();
+  const lines = needle
+    ? all.filter((l) =>
+        `${named ? l.source : ""} ${displayLine(l.raw).text}`
+          .toLowerCase()
+          .includes(needle)
+      )
+    : all;
+  const failed = Object.entries(errors);
 
   useEffect(() => {
     if (isFollowing) {
       box.current?.scrollTo({ top: box.current.scrollHeight });
     }
-  }, [log, error, isFollowing]);
+  }, [logs, errors, query, isFollowing]);
 
-  // The line after the last newline is empty until something is written to it.
-  const lines = log.lines.at(-1) ? log.lines : log.lines.slice(0, -1);
   return (
     <CodeBlock className="h-[60svh] min-h-80" size="sm">
-      <CodeBlockHeader className="pb-2">
-        <CodeBlockTitle className="font-mono">{container}</CodeBlockTitle>
+      {/* One toolbar: which log, what to find in it, how to show it. */}
+      <CodeBlockHeader className="flex-wrap gap-y-2 pb-2">
+        {picker ?? (
+          <CodeBlockTitle className="font-mono">{title}</CodeBlockTitle>
+        )}
+        <InputGroup className="bg-background h-7 w-full sm:w-64">
+          <InputGroupAddon>
+            <IconSearch />
+          </InputGroupAddon>
+          <InputGroupInput
+            aria-label="Search the log"
+            className="text-xs"
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search"
+            type="search"
+            value={query}
+          />
+          {needle ? (
+            <InputGroupAddon
+              align="inline-end"
+              className="font-mono text-xs tabular-nums"
+            >
+              {lines.length}/{all.length}
+            </InputGroupAddon>
+          ) : null}
+        </InputGroup>
         <CodeBlockActions>
           <IconAction
             aria-pressed={isStamped}
@@ -154,12 +241,13 @@ export const LogStream = ({
           >
             <IconTextWrap />
           </IconAction>
-          <CodeBlockCopyButton value={copyText(lines, isStamped)} />
+          <CodeBlockCopyButton value={copyText(lines, isStamped, named)} />
         </CodeBlockActions>
       </CodeBlockHeader>
       <CodeBlockContent
         className="flex-1"
-        lineNumbers={isNumbered}
+        // Numbers mean a place in one log: not in a search or a merge.
+        lineNumbers={isNumbered && !named && !needle}
         onScroll={(e) => {
           const el = e.currentTarget;
           setIsFollowing(
@@ -167,17 +255,27 @@ export const LogStream = ({
           );
         }}
         ref={box}
-        startLine={log.first}
+        startLine={logs[containers[0] ?? ""]?.first ?? 1}
         wrap={isWrapped}
       >
-        {lines.map((raw, i) => (
-          <LogLine key={log.first + i} raw={raw} stamped={isStamped} />
+        {lines.map((l) => (
+          <LogLine
+            key={l.key}
+            raw={l.raw}
+            source={named ? l.source : undefined}
+            stamped={isStamped}
+          />
         ))}
       </CodeBlockContent>
-      {lines.length === 0 && !error ? (
+      {all.length === 0 && failed.length === 0 ? (
         <p className="text-muted-foreground px-3 pb-3">Waiting for output…</p>
       ) : null}
-      {error ? <p className="text-destructive px-3 pb-3">{error}</p> : null}
+      {failed.map(([name, message]) => (
+        <p className="text-destructive px-3 pb-3" key={name}>
+          {named ? `${name}: ` : ""}
+          {message}
+        </p>
+      ))}
       {isFollowing ? null : (
         <Button
           className="absolute bottom-3 left-1/2 -translate-x-1/2"

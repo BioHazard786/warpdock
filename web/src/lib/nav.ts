@@ -1,4 +1,5 @@
 import {
+  IconBell,
   IconHistory,
   IconServer2,
   IconStack2,
@@ -20,6 +21,14 @@ export const NAV = [
         label: "Hosts",
         perm: "agent",
         to: "/agents",
+      },
+      {
+        action: "logs",
+        icon: IconBell,
+        key: "A",
+        label: "Alerts",
+        perm: "stack",
+        to: "/alerts",
       },
     ],
   },
@@ -47,6 +56,8 @@ export const visibleNav = (role: string | undefined) =>
     group: g.group,
     tint: g.tint,
     items: g.items.filter(
-      (n) => !("perm" in n) || (role && can(role, { [n.perm]: ["read"] }))
+      (n) =>
+        !("perm" in n) ||
+        (role && can(role, { [n.perm]: ["action" in n ? n.action : "read"] }))
     ),
   })).filter((g) => g.items.length > 0);

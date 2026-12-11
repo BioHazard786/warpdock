@@ -22,6 +22,7 @@ export const SimpleSelect = ({
   label,
   onChange,
   options,
+  size,
   value,
 }: {
   className?: string;
@@ -31,6 +32,7 @@ export const SimpleSelect = ({
   label?: string;
   onChange: (value: string) => void;
   options: readonly Option[];
+  size?: "sm" | "default";
   value: string;
 }) => (
   <Select
@@ -42,6 +44,7 @@ export const SimpleSelect = ({
       aria-label={label}
       className={cn("w-full", className)}
       id={id}
+      size={size}
     >
       {icon}
       <SelectValue />

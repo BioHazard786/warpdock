@@ -23,6 +23,7 @@ import (
 	"sync"
 
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/distribution/reference"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/api/types/volume"
@@ -72,6 +73,10 @@ func New(socket string, pol *policy.File, stacksDir string) (*Guard, error) {
 		}
 		return ctx
 	}}
+	// HTTP/2 only so Compose's gRPC probe for engine extensions gets an answer (see ServeHTTP).
+	g.srv.Protocols = new(http.Protocols)
+	g.srv.Protocols.SetHTTP1(true)
+	g.srv.Protocols.SetUnencryptedHTTP2(true)
 	go g.srv.Serve(g.ln)
 	return g, nil
 }
@@ -159,6 +164,10 @@ func isRead(method string, s []string) bool {
 }
 
 func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.ProtoMajor == 2 {
+		refuseHTTP2(w, r)
+		return
+	}
 	stack, _ := r.Context().Value(stackKey{}).(string)
 	s, ok := segments(r.URL)
 	switch {
@@ -179,6 +188,21 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	g.proxy.ServeHTTP(w, r)
+}
+
+// refuseHTTP2 answers what comes over HTTP/2, which the Docker API itself never uses: Compose's
+// gRPC calls to engine extensions (scheduled jobs). The policy does not cover them, so they get
+// gRPC's Unimplemented, which Compose reads as the extension being off. A dropped connection
+// instead reads as an extension that is broken, and Compose warns about it on every down.
+func refuseHTTP2(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
+		deny(w, http.StatusHTTPVersionNotSupported, "HTTP/2 is only answered for engine extensions")
+		return
+	}
+	w.Header().Set("Content-Type", "application/grpc")
+	w.WriteHeader(http.StatusOK)
+	w.Header().Set(http.TrailerPrefix+"Grpc-Status", "12") // codes.Unimplemented
+	w.Header().Set(http.TrailerPrefix+"Grpc-Message", "warpdock: engine extensions are not allowed")
 }
 
 var lifecycle = []string{"start", "stop", "restart", "kill", "pause", "unpause", "wait", "rename", "resize"}
@@ -228,6 +252,14 @@ func (g *Guard) mutation(r *http.Request, stack string, s []string) *refusal {
 			return refuse("only pulling an image by name is allowed")
 		}
 		return nil
+	case post && is("images", "*", "tag"):
+		return g.imageTag(ctx, stack, s[1], r.URL.Query())
+	case del && is("images", "*"):
+		// Docker refuses, without force, to delete an image any container uses.
+		if q := r.URL.Query(); !imageID.MatchString(s[1]) || (q.Has("force") && q.Get("force") != "0" && q.Get("force") != "false") {
+			return refuse("only removing an unused image by its ID is allowed")
+		}
+		return nil
 	case post && is("networks", "create"):
 		var req network.CreateRequest
 		if rf := readJSON(r, &req); rf != nil {
@@ -256,6 +288,56 @@ func (g *Guard) mutation(r *http.Request, stack string, s []string) *refusal {
 		return own("volume", s[1])
 	}
 	return refuse("%s %s is not allowed", r.Method, "/"+strings.Join(s, "/"))
+}
+
+var imageID = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// imageTag lets a stack point a tag back at an image it ran before, after an update it rolls back
+// or undoes: only an image from the same repository, and only a tag no other stack's container
+// was created from, so no other stack ends up running different code.
+func (g *Guard) imageTag(ctx context.Context, stack, source string, q url.Values) *refusal {
+	if !imageID.MatchString(source) || q.Get("repo") == "" || q.Get("tag") == "" {
+		return refuse("only tagging an image by its ID, with a repository and a tag, is allowed")
+	}
+	repo, err := reference.ParseNormalizedNamed(q.Get("repo"))
+	if err != nil || !reference.IsNameOnly(repo) {
+		return refuse("bad repository %q", q.Get("repo"))
+	}
+	target, err := reference.WithTag(repo, q.Get("tag"))
+	if err != nil {
+		return refuse("bad tag %q", q.Get("tag"))
+	}
+	img, err := g.docker.ImageInspect(ctx, source)
+	if err != nil {
+		return refuse("image %s: %v", source, err)
+	}
+	same := false
+	for _, r := range append(img.RepoTags, img.RepoDigests...) {
+		if n, err := reference.ParseNormalizedNamed(r); err == nil && n.Name() == repo.Name() {
+			same = true
+		}
+	}
+	if !same {
+		return refuse("image %s is not from %s", source, repo.Name())
+	}
+	res, err := g.docker.ContainerList(ctx, client.ContainerListOptions{All: true})
+	if err != nil {
+		return &refusal{http.StatusBadGateway, "listing containers: " + err.Error()}
+	}
+	for _, c := range res.Items {
+		if c.Labels[policy.ProjectLabel] == stack {
+			continue
+		}
+		// The summary shows an image ID once the tag has moved; the config keeps the name.
+		ins, err := g.docker.ContainerInspect(ctx, c.ID, client.ContainerInspectOptions{})
+		if err != nil || ins.Container.Config == nil {
+			return &refusal{http.StatusBadGateway, "inspecting container " + c.ID}
+		}
+		if n, err := reference.ParseNormalizedNamed(ins.Container.Config.Image); err == nil && reference.TagNameOnly(n).String() == target.String() {
+			return refuse("%s is also used outside stack %s", reference.FamiliarString(target), stack)
+		}
+	}
+	return nil
 }
 
 // inside guards anything that runs code or writes files inside an existing container.

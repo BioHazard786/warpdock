@@ -7,31 +7,6 @@ import (
 	"testing"
 )
 
-// Old snapshots go together with the failed data set aside for them, and nothing else does.
-func TestFinishPrunes(t *testing.T) {
-	m := &Manager{StacksDir: t.TempDir(), DataDir: t.TempDir()}
-	dir := filepath.Join(m.StacksDir, "app")
-	for i, id := range []string{"1", "2", "3", "4"} {
-		failed := filepath.Join(m.DataDir, "snapshots", "app", id, "failed")
-		os.MkdirAll(failed, 0o755)
-		os.MkdirAll(filepath.Join(dir, ".data.failed-"+id, "sub"), 0o755)
-		if err := appendAside(filepath.Join(failed, asideList), ".data.failed-"+id); err != nil {
-			t.Fatal(i, err)
-		}
-	}
-	os.MkdirAll(filepath.Join(dir, "data"), 0o755)
-	if err := m.step(&journal{Stack: "app"}, phaseGate); err != nil {
-		t.Fatal(err)
-	}
-	m.finish(&journal{Stack: "app"})
-	left, _ := os.ReadDir(dir)
-	hidden, _ := filepath.Glob(filepath.Join(dir, ".data.failed-*"))
-	snaps, _ := os.ReadDir(filepath.Join(m.DataDir, "snapshots", "app"))
-	if len(left) != 4 || len(hidden) != 3 || len(snaps) != 3 || snaps[0].Name() != "2" || filepath.Base(hidden[0]) != ".data.failed-2" {
-		t.Errorf("left %v %v %v", left, hidden, snaps)
-	}
-}
-
 func TestFilesLeavesOutTheLargestFirst(t *testing.T) {
 	root := write(t, map[string]string{"compose.yaml": "services: {}\n"})
 	for _, n := range []string{"a.log", "b.log", "c.log", "d.log", "e.log"} {

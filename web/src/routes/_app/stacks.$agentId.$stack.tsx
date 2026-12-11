@@ -1,7 +1,9 @@
 import {
   IconBox,
+  IconDownload,
   IconFileCode,
   IconFileText,
+  IconHistory,
   IconMoodEmpty,
   IconPlayerPlay,
   IconPlayerStop,
@@ -15,10 +17,13 @@ import type { ReactNode } from "react";
 import { z } from "zod";
 
 import { ConfirmAction } from "@/components/confirm-action";
+import { ContainerStats } from "@/components/container-stats";
 import { ContainerTable } from "@/components/container-table";
 import { LogStream } from "@/components/log-stream";
 import { SimpleSelect } from "@/components/simple-select";
 import { StackEditor } from "@/components/stack-editor";
+import { StackHistory } from "@/components/stack-history";
+import { StackUpdates } from "@/components/stack-updates";
 import {
   EmptyState,
   PageHeader,
@@ -28,6 +33,7 @@ import {
 } from "@/components/status";
 import { Terminal } from "@/components/terminal";
 import { Alert, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import {
   Breadcrumb,
   BreadcrumbItem,
@@ -53,15 +59,27 @@ import { useStackMutation } from "@/lib/use-stack-mutation";
 import type { ContainerInfo, DeployStatus } from "@/server/domain/stacks";
 import { stackActionFn } from "@/server/functions/stacks";
 
-const TABS = ["containers", "files", "logs", "shell"] as const;
+const TABS = [
+  "containers",
+  "files",
+  "updates",
+  "history",
+  "logs",
+  "shell",
+] as const;
 type Tab = (typeof TABS)[number];
 
 const TAB_META = {
   containers: { icon: IconBox, label: "Containers" },
   files: { icon: IconFileCode, label: "Files" },
+  history: { icon: IconHistory, label: "History" },
   logs: { icon: IconFileText, label: "Logs" },
   shell: { icon: IconTerminal2, label: "Shell" },
+  updates: { icon: IconDownload, label: "Updates" },
 } as const;
+
+// Container names cannot hold a *.
+const ALL = "*";
 
 const searchSchema = z.object({
   container: z.string().optional().catch(undefined),
@@ -85,11 +103,22 @@ const lastDeploy = (status: DeployStatus | undefined) => {
     return { hint: status.error, label: "Failed" };
   }
   if (status?.last) {
-    return status.last.outcome === "deployed"
-      ? { hint: "healthy when it finished", label: "Deployed" }
-      : { hint: status.last.reason, label: "Rolled back" };
+    switch (status.last.outcome) {
+      case "deployed": {
+        return { hint: "healthy when it finished", label: "Deployed" };
+      }
+      case "interrupted": {
+        return {
+          hint: "stopped before changing anything",
+          label: "Interrupted",
+        };
+      }
+      default: {
+        return { hint: status.last.reason, label: "Rolled back" };
+      }
+    }
   }
-  return { hint: "none since the agent started", label: "—" };
+  return { hint: "none recorded on the host", label: "—" };
 };
 
 const StackStats = ({
@@ -155,6 +184,7 @@ const StackActions = ({
     stackActionFn({ data: { agentId, op, stack } })
   );
   const busy = action.isPending;
+  const pending = busy ? action.variables : undefined;
   const isAnyRunning = containers.some((c) => c.state === "running");
   const isAllRunning = containers.every((c) => c.state === "running");
   return (
@@ -166,7 +196,11 @@ const StackActions = ({
             onClick={() => action.mutate("start")}
             variant="outline"
           >
-            <IconPlayerPlay data-icon="inline-start" />
+            {pending === "start" ? (
+              <Spinner data-icon="inline-start" />
+            ) : (
+              <IconPlayerPlay data-icon="inline-start" />
+            )}
             Start
           </Button>
         )}
@@ -176,7 +210,7 @@ const StackActions = ({
             onClick={() => action.mutate("restart")}
             variant="outline"
           >
-            {busy ? (
+            {pending === "restart" ? (
               <Spinner data-icon="inline-start" />
             ) : (
               <IconRefresh data-icon="inline-start" />
@@ -190,7 +224,11 @@ const StackActions = ({
             onClick={() => action.mutate("stop")}
             variant="outline"
           >
-            <IconPlayerStop data-icon="inline-start" />
+            {pending === "stop" ? (
+              <Spinner data-icon="inline-start" />
+            ) : (
+              <IconPlayerStop data-icon="inline-start" />
+            )}
             Stop
           </Button>
         ) : null}
@@ -203,6 +241,7 @@ const StackActions = ({
         title={`Take ${stack} down?`}
         variant="destructive"
       >
+        {pending === "down" ? <Spinner data-icon="inline-start" /> : null}
         Down
       </ConfirmAction>
     </>
@@ -211,17 +250,25 @@ const StackActions = ({
 
 /** Picks which container a stream tab shows; nothing to pick when there is only one. */
 const StreamTab = ({
+  all = false,
   children,
   containers,
   onPick,
   picked,
 }: {
-  children: (container: string) => ReactNode;
+  /** Offer all containers at once, as ALL. */
+  all?: boolean;
+  /** Gets the container to show, and the picker for its header (none with one container). */
+  children: (container: string, picker: ReactNode) => ReactNode;
   containers: ContainerInfo[];
   onPick: (container: string) => void;
   picked: string | undefined;
 }) => {
-  const current = containers.find((c) => c.name === picked) ?? containers[0];
+  const merged = all && containers.length > 1;
+  const current =
+    merged && picked === ALL
+      ? { name: ALL }
+      : (containers.find((c) => c.name === picked) ?? containers[0]);
   if (!current) {
     return (
       <EmptyState icon={IconMoodEmpty} title="No container is running">
@@ -229,23 +276,24 @@ const StreamTab = ({
       </EmptyState>
     );
   }
-  return (
-    <div className="flex flex-col gap-3">
-      {containers.length > 1 ? (
-        <div className="max-w-72">
-          <SimpleSelect
-            id="stream-container"
-            label="Container"
-            onChange={onPick}
-            options={containers.map((c) => ({ label: c.name, value: c.name }))}
-            value={current.name}
-          />
-        </div>
-      ) : null}
-      {/* Keyed: another container starts an empty log or a new shell. */}
-      <div key={current.name}>{children(current.name)}</div>
-    </div>
-  );
+  const picker =
+    containers.length > 1 ? (
+      <SimpleSelect
+        className="bg-background w-auto max-w-56 min-w-40 font-mono text-xs"
+        icon={<IconBox className="text-muted-foreground size-3.5" />}
+        id="stream-container"
+        label="Container"
+        onChange={onPick}
+        options={[
+          ...(merged ? [{ label: "All containers", value: ALL }] : []),
+          ...containers.map((c) => ({ label: c.name, value: c.name })),
+        ]}
+        size="sm"
+        value={current.name}
+      />
+    ) : null;
+  // Keyed: another container starts an empty log or a new shell.
+  return <div key={current.name}>{children(current.name, picker)}</div>;
 };
 
 const StackBreadcrumb = ({ host, stack }: { host: string; stack: string }) => (
@@ -271,6 +319,7 @@ const StackTabs = ({
   containers,
   managed,
   stack,
+  updates,
 }: {
   agentId: string;
   canDeploy: boolean;
@@ -278,6 +327,7 @@ const StackTabs = ({
   containers: ContainerInfo[];
   managed: boolean;
   stack: string;
+  updates: number;
 }) => {
   const search = Route.useSearch();
   const navigate = Route.useNavigate();
@@ -285,14 +335,20 @@ const StackTabs = ({
   const canLogs = allowed({ stack: ["logs"] });
   const canShell = managed && allowed({ stack: ["exec"] });
   const hasContainers = containers.length > 0;
+  // Tabs stay put when a stack stops or goes down, so nobody is moved off the one they read.
   const shown: Record<Tab, boolean> = {
-    containers: hasContainers,
+    containers: true,
     files: canDeploy,
-    logs: hasContainers && canLogs,
-    shell: hasContainers && canShell,
+    history: managed && canLogs,
+    logs: canLogs,
+    shell: canShell,
+    updates: managed,
   };
+  const running = containers.filter((c) => c.state === "running");
   const tabs = TABS.filter((t) => shown[t]);
-  const tab = tabs.find((t) => t === search.tab) ?? tabs[0];
+  // A stack with nothing running opens on its files, where it gets deployed.
+  const fallback = !hasContainers && shown.files ? "files" : tabs[0];
+  const tab = tabs.find((t) => t === search.tab) ?? fallback;
   const open = (next: Tab, container?: string) =>
     navigate({
       replace: true,
@@ -305,27 +361,69 @@ const StackTabs = ({
   }
   return (
     <Tabs onValueChange={(v) => open(v as Tab)} value={tab}>
-      <TabsList variant="line">
+      {/* Six labels do not fit a phone: icons only there, the label still read out. */}
+      <TabsList className="max-w-full" variant="line">
         {tabs.map((t) => {
           const { icon: Icon, label } = TAB_META[t];
           return (
-            <TabsTrigger key={t} value={t}>
+            <TabsTrigger
+              className="max-sm:px-2.5"
+              key={t}
+              title={label}
+              value={t}
+            >
               <Icon />
-              {label}
+              <span className="max-sm:sr-only">{label}</span>
+              {t === "updates" && updates > 0 ? (
+                <Badge variant="secondary">{updates}</Badge>
+              ) : null}
             </TabsTrigger>
           );
         })}
       </TabsList>
       {shown.containers ? (
         <TabsContent className="pt-4" value="containers">
-          <ContainerTable
-            agentId={agentId}
-            canLogs={canLogs}
-            canOperate={canOperate}
-            canShell={canShell}
-            containers={containers}
-            onOpen={open}
-          />
+          {hasContainers ? (
+            <ContainerTable
+              agentId={agentId}
+              canLogs={canLogs}
+              canOperate={canOperate}
+              canShell={canShell}
+              containers={containers}
+              onOpen={open}
+            />
+          ) : (
+            <EmptyState
+              action={
+                canDeploy ? (
+                  <Button onClick={() => open("files")} variant="outline">
+                    <IconFileCode data-icon="inline-start" />
+                    Open the files
+                  </Button>
+                ) : null
+              }
+              icon={IconMoodEmpty}
+              title="Nothing runs here"
+            >
+              {canDeploy
+                ? "Deploy the stack from its files to start it."
+                : "The stack has no containers on this host."}
+            </EmptyState>
+          )}
+          <div className="mt-6 flex flex-col gap-4">
+            {running.map((c) => (
+              <ContainerStats
+                agentId={agentId}
+                container={c.name}
+                key={c.name}
+              />
+            ))}
+          </div>
+        </TabsContent>
+      ) : null}
+      {shown.updates ? (
+        <TabsContent className="pt-4" value="updates">
+          <StackUpdates agentId={agentId} canDeploy={canDeploy} stack={stack} />
         </TabsContent>
       ) : null}
       {shown.files ? (
@@ -334,14 +432,27 @@ const StackTabs = ({
           <StackEditor agentId={agentId} stack={stack} />
         </TabsContent>
       ) : null}
+      {shown.history ? (
+        <TabsContent className="pt-4" value="history">
+          <StackHistory agentId={agentId} canDeploy={canDeploy} stack={stack} />
+        </TabsContent>
+      ) : null}
       {shown.logs ? (
         <TabsContent className="pt-4" value="logs">
           <StreamTab
+            all
             containers={containers}
             onPick={(c) => open("logs", c)}
             picked={search.container}
           >
-            {(c) => <LogStream agentId={agentId} container={c} />}
+            {(c, picker) => (
+              <LogStream
+                agentId={agentId}
+                containers={c === ALL ? containers.map((x) => x.name) : [c]}
+                picker={picker}
+                title={c === ALL ? "All containers" : c}
+              />
+            )}
           </StreamTab>
         </TabsContent>
       ) : null}
@@ -352,13 +463,15 @@ const StackTabs = ({
             onPick={(c) => open("shell", c)}
             picked={search.container}
           >
-            {(c) => (
+            {(c, picker) => (
               <CodeBlock className="h-[60svh] min-h-80 gap-2" size="sm">
                 <CodeBlockHeader>
-                  <CodeBlockTitle className="font-mono">
-                    <IconTerminal2 />
-                    {c}
-                  </CodeBlockTitle>
+                  {picker ?? (
+                    <CodeBlockTitle className="font-mono">
+                      <IconTerminal2 />
+                      {c}
+                    </CodeBlockTitle>
+                  )}
                 </CodeBlockHeader>
                 <Terminal agentId={agentId} container={c} />
               </CodeBlock>
@@ -444,6 +557,7 @@ const StackPage = () => {
             containers={containers}
             managed={managed}
             stack={stack}
+            updates={info?.updates ?? 0}
           />
         </>
       )}

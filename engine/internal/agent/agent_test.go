@@ -2,13 +2,21 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"github.com/BioHazard786/warpdock/engine/internal/notify"
+	"github.com/BioHazard786/warpdock/engine/internal/secrets"
+	"github.com/coder/websocket"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +36,8 @@ type fakeOps struct {
 	calls []string
 	files map[string][]byte
 	slow  chan struct{} // holds back a deploy of the stack "slow"
+	log   string        // the deploy log DeployLog returns
+	live  bool          // whether that deploy still runs
 }
 
 func (f *fakeOps) record(s string) {
@@ -48,8 +58,14 @@ func (f *fakeOps) Plan(_ context.Context, s string, files map[string][]byte) (*s
 	f.mu.Unlock()
 	return &stack.Plan{Stack: s, Hash: "h"}, nil
 }
+func (f *fakeOps) PlanRestore(_ context.Context, s string, r stack.Restore) (*stack.Plan, error) {
+	return &stack.Plan{Stack: s, Hash: "r", Restore: &r}, nil
+}
 func (f *fakeOps) Deploy(_ context.Context, s string, _ map[string][]byte, hash string, o stack.DeployOptions) (*stack.Result, error) {
-	f.record("deploy " + s + " " + hash)
+	f.record("deploy " + s + " " + hash + " " + o.By)
+	if o.Restore != nil {
+		f.record(fmt.Sprintf("restore %s %t", o.Restore.ID, o.Restore.Data))
+	}
 	if s == "slow" {
 		<-f.slow
 	}
@@ -57,6 +73,33 @@ func (f *fakeOps) Deploy(_ context.Context, s string, _ map[string][]byte, hash 
 		return nil, errors.New("the plan breaks this host's policy")
 	}
 	return &stack.Result{ID: "d1", Outcome: "deployed"}, nil
+}
+func (f *fakeOps) History(s string) ([]stack.Entry, error) {
+	if s == "old" {
+		return []stack.Entry{{ID: "d0", Outcome: "rolled-back", Reason: "x is unhealthy"}}, nil
+	}
+	return []stack.Entry{}, nil
+}
+func (f *fakeOps) DeployLog(s, id string) (string, func() bool, error) {
+	if f.log == "" {
+		return "", nil, errors.New("no deploy output")
+	}
+	return f.log, func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.live }, nil
+}
+func (f *fakeOps) UpdateState(s string) (*stack.Updates, error) {
+	return &stack.Updates{Updates: []stack.Update{{Service: "web", Latest: "sha256:new"}}}, nil
+}
+func (f *fakeOps) Check(_ context.Context, s string) (*stack.Updates, error) {
+	f.record("check " + s)
+	return f.UpdateState(s)
+}
+func (f *fakeOps) Pull(_ context.Context, s string, services []string) error {
+	f.record("pull " + s + " " + strings.Join(services, ","))
+	return nil
+}
+func (f *fakeOps) SetUpdatePolicy(s string, p stack.UpdatePolicy) (*stack.Updates, error) {
+	f.record(fmt.Sprintf("policy %s %t %s %s", s, p.Auto, p.Window, p.MinAge))
+	return f.UpdateState(s)
 }
 func (f *fakeOps) Action(_ context.Context, s, op string) error {
 	f.record("action " + s + " " + op)
@@ -125,8 +168,11 @@ func TestCalls(t *testing.T) {
 		{"host", `{}`, `"docker":"29"`},
 		{"files", `{"stack":"app"}`, `{"result":{"files":{"compose.yaml":"services: {}\n"}}}`},
 		{"plan", `{"stack":"app","files":{"compose.yaml":"x"}}`, `"hash":"h"`},
-		{"deploy", `{"stack":"app","planHash":"h"}`, `"outcome":"deployed"`},
+		{"plan", `{"stack":"app","restore":{"id":"d0","data":true}}`, `"restore":{"id":"d0","data":true}`},
+		{"deploy", `{"stack":"app","planHash":"h","by":"u1"}`, `"outcome":"deployed"`},
 		{"deploy.status", `{"stack":"app"}`, `"running":false,"last":{"id":"d1"`},
+		{"deploy.status", `{"stack":"old"}`, `"last":{"id":"d0","outcome":"rolled-back","reason":"x is unhealthy"}`},
+		{"history", `{"stack":"old"}`, `{"result":{"deploys":[{"id":"d0"`},
 		{"action", `{"stack":"app","op":"restart"}`, `{"result":{}}`},
 		{"container", `{"container":"c1","op":"stop"}`, `{"result":{}}`},
 	} {
@@ -138,7 +184,7 @@ func TestCalls(t *testing.T) {
 	if string(ops.files["compose.yaml"]) != "x" {
 		t.Errorf("plan files: %v", ops.files)
 	}
-	want := []string{"deploy app h", "action app restart", "container c1 stop"}
+	want := []string{"deploy app h u1", "action app restart", "container c1 stop"}
 	if strings.Join(ops.calls, "|") != strings.Join(want, "|") {
 		t.Errorf("calls %v", ops.calls)
 	}
@@ -147,6 +193,29 @@ func TestCalls(t *testing.T) {
 	call(t, srv, "plan", `{"stack":"app"}`)
 	if ops.files != nil {
 		t.Errorf("plan without files got %v", ops.files)
+	}
+	for _, c := range [][3]string{
+		{"updates", `{"stack":"app"}`, ""},
+		{"updates.check", `{"stack":"app"}`, "check app"},
+		{"updates.pull", `{"stack":"app","services":["web"]}`, "pull app web"},
+		{"updates.policy", `{"stack":"app","policy":{"auto":true,"window":"03:00-05:00","minAge":"24h"}}`, "policy app true 03:00-05:00 24h"},
+	} {
+		code, body := call(t, srv, c[0], c[1])
+		if code != 200 || !strings.Contains(body, `"latest":"sha256:new"`) || (c[2] != "" && ops.calls[len(ops.calls)-1] != c[2]) {
+			t.Errorf("%s: %d %s %v", c[0], code, body, ops.calls)
+		}
+	}
+	for _, c := range [][2]string{{"updates.pull", `{"stack":"app"}`}, {"updates.policy", `{"stack":"app"}`}} {
+		if code, _ := call(t, srv, c[0], c[1]); code != 502 {
+			t.Errorf("%s without its parameter: %d", c[0], code)
+		}
+	}
+	if code, _ := call(t, srv, "plan", `{"stack":"app","restore":{"id":"d0"},"files":{}}`); code != 502 {
+		t.Errorf("a restore with files: %d", code)
+	}
+	call(t, srv, "deploy", `{"stack":"app","planHash":"r","restore":{"id":"d0","data":true}}`)
+	if got := ops.calls[len(ops.calls)-1]; got != "restore d0 true" {
+		t.Errorf("restore not passed on: %v", ops.calls)
 	}
 	if code, body := call(t, srv, "deploy", `{"stack":"broken","planHash":"h"}`); code != 502 || !strings.Contains(body, "policy") {
 		t.Errorf("failed deploy: %d %s", code, body)
@@ -214,5 +283,127 @@ func TestCheckURL(t *testing.T) {
 		if err := CheckURL(raw); (err == nil) != ok {
 			t.Errorf("%s: %v", raw, err)
 		}
+	}
+}
+
+// streamOf opens a browser stream through the hub, as the dashboard does.
+func streamOf(t *testing.T, srv *httptest.Server, method, params string) *websocket.Conn {
+	t.Helper()
+	req, _ := http.NewRequest("POST", srv.URL+"/internal/streams", strings.NewReader(`{"agent":"agent-one","method":"`+method+`","params":`+params+`}`))
+	req.Header.Set("Authorization", "Bearer "+key)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tk struct{ Ticket string }
+	json.NewDecoder(res.Body).Decode(&tk)
+	res.Body.Close()
+	ws, _, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(srv.URL, "http")+"/stream?ticket="+tk.Ticket,
+		&websocket.DialOptions{HTTPHeader: http.Header{"Origin": {"https://panel.example"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ws
+}
+
+// A deploy's log arrives line by line, follows the deploy while it runs, and ends with it.
+func TestDeployLogStream(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log.jsonl")
+	os.WriteFile(path, []byte(`{"msg":"one"}`+"\n"+`{"msg":"two"}`+"\n"), 0o600)
+	ops := &fakeOps{log: path, live: true}
+	_, srv := setup(t, ops)
+	ws := streamOf(t, srv, "deploy", `{"stack":"app"}`)
+	defer ws.CloseNow()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	next := func() string {
+		typ, b, err := ws.Read(ctx)
+		if err != nil || typ != websocket.MessageBinary {
+			t.Fatalf("read: %v %v", typ, err)
+		}
+		return string(b)
+	}
+	if a, b := next(), next(); a != `{"msg":"one"}` || b != `{"msg":"two"}` {
+		t.Fatalf("%s %s", a, b)
+	}
+	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	f.WriteString(`{"msg":"three"}` + "\n")
+	f.Close()
+	ops.mu.Lock()
+	ops.live = false
+	ops.mu.Unlock()
+	if c := next(); c != `{"msg":"three"}` {
+		t.Fatalf("a line written while it ran: %s", c)
+	}
+	if _, _, err := ws.Read(ctx); err == nil || ctx.Err() != nil {
+		t.Errorf("the stream outlived the deploy: %v", err)
+	}
+
+	ops.log = ""
+	bad := streamOf(t, srv, "deploy", `{"stack":"app"}`)
+	defer bad.CloseNow()
+	if typ, b, err := bad.Read(ctx); err != nil || typ != websocket.MessageText || !strings.Contains(string(b), "no deploy output") {
+		t.Errorf("no log: %v %s %v", typ, b, err)
+	}
+}
+
+// An event made while the hub is away reaches it once connected; each is stored and sent once,
+// however often the agent resends it.
+func TestEventsReachTheHubOnce(t *testing.T) {
+	s := store.Test(t)
+	s.AddAgent(t, "org", "one", "wda_one")
+	var hooks atomic.Int32
+	webhook := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hooks.Add(1) }))
+	t.Cleanup(webhook.Close)
+	box := secrets.New(key)
+	sealed, _ := box.Seal(`{"url":"` + webhook.URL + `"}`)
+	s.DB.Exec(`INSERT INTO channels (id, organization_id, name, type, config, secret, created_at) VALUES ('c1', 'org', 'ops', 'webhook', '{}', ?, 0)`, sealed)
+	h := hub.New(s, key, "https://panel.example", slog.New(slog.DiscardHandler))
+	h.Notify = &notify.Sender{Secrets: box, HTTP: webhook.Client()}
+	srv := httptest.NewServer(h.Handler())
+	t.Cleanup(srv.Close)
+
+	outbox := t.TempDir()
+	a := &Agent{URL: "ws" + strings.TrimPrefix(srv.URL, "http") + "/agent/ws", Token: "wda_one", Ops: &fakeOps{}, Outbox: outbox,
+		Hello: proto.Hello{Hostname: "box"}, Log: slog.New(slog.DiscardHandler), MinBackoff: 10 * time.Millisecond}
+	first := proto.Event{ID: "e1", Kind: "deploy.rolled-back", Stack: "web", Text: "A deploy of web was rolled back: x"}
+	a.Emit(first) // no hub yet: kept on disk
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go a.Run(ctx)
+	waitOnline(t, srv)
+
+	rows := func() int {
+		var n int
+		s.DB.QueryRow(`SELECT count(*) FROM events WHERE organization_id = 'org' AND agent_id = 'agent-one'`).Scan(&n)
+		return n
+	}
+	queued := func() int { f, _ := filepath.Glob(filepath.Join(outbox, "*.json")); return len(f) }
+	eventually := func(what string, ok func() bool) {
+		t.Helper()
+		for range 200 {
+			if ok() {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("%s: %d rows, %d queued, %d webhooks", what, rows(), queued(), hooks.Load())
+	}
+	eventually("the queued event arrives", func() bool { return rows() == 1 && queued() == 0 && hooks.Load() == 1 })
+	a.Emit(proto.Event{Kind: "container.unhealthy", Stack: "web", Text: "web-app-1 turned unhealthy"})
+	eventually("a live event arrives", func() bool { return rows() == 2 && queued() == 0 && hooks.Load() == 2 })
+
+	// The ack got lost: the agent sends it again after reconnecting. Stored and sent once.
+	a.queue(first)
+	h.Close()
+	eventually("resent and acknowledged again", func() bool { return queued() == 0 })
+	time.Sleep(50 * time.Millisecond)
+	if rows() != 2 || hooks.Load() != 2 {
+		t.Errorf("a resent event counted twice: %d rows, %d webhooks", rows(), hooks.Load())
+	}
+	var text, stack string
+	s.DB.QueryRow(`SELECT text, stack FROM events WHERE id = 'agent-one/e1'`).Scan(&text, &stack)
+	if text != first.Text || stack != "web" {
+		t.Errorf("stored %q %q", text, stack)
 	}
 }

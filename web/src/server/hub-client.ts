@@ -60,7 +60,7 @@ export interface Hub {
   ) => Promise<unknown>;
   ticket: (
     agentId: string,
-    method: "logs" | "exec",
+    method: "logs" | "exec" | "deploy" | "stats",
     params: object
   ) => Promise<string>;
 }
@@ -83,3 +83,7 @@ export const hub: Hub = {
     return res.ticket;
   },
 };
+
+/** Sends a test alert to a channel; the caller checks it belongs to the user's workspace. */
+export const testChannelOnHub = (id: string) =>
+  post(`/internal/channels/${encodeURIComponent(id)}/test`, {}, 30_000);

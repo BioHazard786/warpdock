@@ -94,6 +94,11 @@ const badges = (names: string[]) =>
   ));
 
 const summary = (plan: Plan) => {
+  if (plan.restore) {
+    return plan.restore.data
+      ? "Back to the files, images and data from before that deploy. Nothing has changed yet."
+      : "Back to the files and images from before that deploy; the data stays as it is. Nothing has changed yet.";
+  }
   if (plan.drift) {
     return "What runs no longer matches these files. A deploy fixes that.";
   }
@@ -108,6 +113,43 @@ const Verdict = ({ plan }: { plan: Plan }) =>
   ) : (
     <Badge variant="outline">Ready</Badge>
   );
+
+/** Whether the deploy snapshots the data first: always for an undo with data, else the user's call. */
+const SnapshotChoice = ({
+  busy,
+  onSkipSnapshot,
+  plan,
+  skipSnapshot,
+}: {
+  busy: boolean;
+  onSkipSnapshot: (skip: boolean) => void;
+  plan: Plan;
+  skipSnapshot: boolean;
+}) => {
+  if (plan.restore?.data) {
+    return (
+      <span className="text-muted-foreground">
+        What the data holds now is snapshotted first, so this can be undone too.
+      </span>
+    );
+  }
+  if (!plan.snapshot.mounts?.length) {
+    return <span className="text-muted-foreground">No data to snapshot.</span>;
+  }
+  return (
+    <Field className="w-fit" orientation="horizontal">
+      <Checkbox
+        checked={skipSnapshot}
+        disabled={busy}
+        id="skip-snapshot"
+        onCheckedChange={onSkipSnapshot}
+      />
+      <FieldLabel htmlFor="skip-snapshot">
+        Skip the data snapshot (a rollback then restores files and images only)
+      </FieldLabel>
+    </Field>
+  );
+};
 
 /** What a deploy would do, and the button that does it. */
 export const PlanCard = ({
@@ -167,29 +209,19 @@ export const PlanCard = ({
       </CardContent>
       {isBlocked ? null : (
         <CardFooter className="flex-wrap justify-between gap-3">
-          {mounts?.length ? (
-            <Field className="w-fit" orientation="horizontal">
-              <Checkbox
-                checked={skipSnapshot}
-                disabled={busy}
-                id="skip-snapshot"
-                onCheckedChange={onSkipSnapshot}
-              />
-              <FieldLabel htmlFor="skip-snapshot">
-                Skip the data snapshot (a rollback then restores files and
-                images only)
-              </FieldLabel>
-            </Field>
-          ) : (
-            <span className="text-muted-foreground">No data to snapshot.</span>
-          )}
+          <SnapshotChoice
+            busy={busy}
+            onSkipSnapshot={onSkipSnapshot}
+            plan={plan}
+            skipSnapshot={skipSnapshot}
+          />
           <Button className="ml-auto" disabled={busy} onClick={onDeploy}>
             {deploying ? (
               <Spinner data-icon="inline-start" />
             ) : (
               <IconRocket data-icon="inline-start" />
             )}
-            Deploy
+            {plan.restore ? "Undo" : "Deploy"}
           </Button>
         </CardFooter>
       )}

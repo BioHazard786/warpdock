@@ -23,6 +23,9 @@ import (
 // errNoCompose: the stack has no compose file (yet).
 var errNoCompose = errors.New("no compose.yaml")
 
+// errFirstDeploy: an undo of the deploy that created the stack.
+var errFirstDeploy = errors.New("that was the stack's first deploy")
+
 var composeFiles = []string{"compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"}
 
 // overrideFiles are merged by the docker compose CLI. Ignoring one would silently drop its settings.
@@ -48,6 +51,9 @@ type files struct {
 
 func (f *files) ReadFile(name string) ([]byte, error) {
 	b, ok := f.proposed[name]
+	if ok && b == nil { // the proposal deletes it
+		return nil, fs.ErrNotExist
+	}
 	if !ok {
 		var err error
 		if b, err = f.root.ReadFile(name); err != nil {
@@ -59,8 +65,8 @@ func (f *files) ReadFile(name string) ([]byte, error) {
 }
 
 func (f *files) exists(name string) bool {
-	if _, ok := f.proposed[name]; ok {
-		return true
+	if b, ok := f.proposed[name]; ok {
+		return b != nil
 	}
 	_, err := f.root.Lstat(name)
 	return err == nil

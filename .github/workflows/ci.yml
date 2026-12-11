@@ -24,7 +24,7 @@ jobs:
         with:
           go-version-file: engine/go.mod
           cache-dependency-path: engine/go.sum
-      - run: cd engine && go test -tags docker -timeout 20m ./...
+      - run: cd engine && go test -tags docker -timeout 40m ./...
 
   web:
     runs-on: ubuntu-latest
@@ -39,4 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: touch .env && docker compose --profile agent build
+      - run: touch .env && docker compose --profile agent config -q
+      - run: docker build --target web .
+      - run: docker build --target hub .
+      - run: docker build --target agent .

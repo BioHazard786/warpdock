@@ -8,3 +8,27 @@ CREATE TABLE agents (
   created_at      INTEGER NOT NULL,     -- unix ms
   last_seen_at    INTEGER               -- unix ms, written by the hub only
 );
+
+-- Where a workspace's alerts go. Written by the web app; the hub reads them to deliver.
+CREATE TABLE channels (
+  id              TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL,
+  name            TEXT NOT NULL,
+  type            TEXT NOT NULL,  -- webhook, telegram, discord, slack, ntfy, email
+  config          TEXT NOT NULL,  -- JSON, in the clear
+  secret          TEXT,           -- sealed JSON (PROTOCOL.md §6)
+  created_at      INTEGER NOT NULL
+);
+
+-- What happened on the hosts. Written by the hub only, each event once.
+CREATE TABLE events (
+  id              TEXT PRIMARY KEY, -- <agent id>/<event id>
+  organization_id TEXT NOT NULL,
+  agent_id        TEXT,             -- null once the host is removed
+  kind            TEXT NOT NULL,
+  stack           TEXT,
+  container       TEXT,
+  deploy          TEXT,
+  text            TEXT NOT NULL,
+  created_at      INTEGER NOT NULL  -- unix ms, when it happened on the host
+);

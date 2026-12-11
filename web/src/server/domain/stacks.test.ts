@@ -16,6 +16,10 @@ import {
   planStack,
   stackAction,
   stackFiles,
+  pullUpdates,
+  setUpdatePolicy,
+  stackHistory,
+  stackUpdates,
   streamTicket,
 } from "./stacks";
 
@@ -33,6 +37,15 @@ const fakeHub = (offline: string[] = []) => {
       }
       if (method === "deploy") {
         return { id: "d1", outcome: "rolled-back", reason: "health" };
+      }
+      if (method === "history") {
+        return {
+          deploys: [
+            { by: "u-owner", id: "d2", outcome: "deployed" },
+            { by: "u-gone", id: "d1", outcome: "rolled-back" },
+            { id: "d0", outcome: "interrupted" },
+          ],
+        };
       }
       if (method === "files") {
         return { files: { ".env": "X=1" } };
@@ -106,7 +119,15 @@ describe("stacks", () => {
     await expect(
       streamTicket(db, hub, viewer, { agentId, container: "c", method: "logs" })
     ).resolves.toBe("t1");
-    expect(calls.map((c) => c.method)).toEqual(["inventory", "logs"]);
+    // Resource use is for anyone who sees what runs.
+    await expect(
+      streamTicket(db, hub, client, {
+        agentId,
+        container: "c",
+        method: "stats",
+      })
+    ).resolves.toBe("t1");
+    expect(calls.map((c) => c.method)).toEqual(["inventory", "logs", "stats"]);
   });
 
   it("rejects bad stack and file names before reaching the host", async () => {
@@ -172,6 +193,7 @@ describe("stacks", () => {
       method: "deploy",
       params: {
         files: { "compose.yaml": "services: {}" },
+        by: owner.userId,
         planHash: "h1",
         stack: "web",
       },
@@ -185,5 +207,119 @@ describe("stacks", () => {
       meta: { deployId: "d1", outcome: "rolled-back", reason: "health" },
       target: "box/web",
     });
+  });
+
+  it("names who deployed, only from this workspace, for those who may read logs", async () => {
+    const { agentId, db, owner } = await setup();
+    const viewer = await makeActor(db, "viewer", owner.orgId);
+    const client = await makeActor(db, "client", owner.orgId);
+    const outsider = await makeActor(db);
+    const { hub } = fakeHub();
+    const asOwner: Hub = {
+      ...hub,
+      call: async (id, method, params) => {
+        const res = (await hub.call(id, method, params)) as {
+          deploys: { by?: string }[];
+        };
+        // The host echoes whatever IDs the panel sent it, including another workspace's user.
+        res.deploys[0].by = owner.userId;
+        res.deploys[1].by = outsider.userId;
+        return res;
+      },
+    };
+    const t = { agentId, stack: "web" };
+    const h = await stackHistory(db, asOwner, viewer, t);
+    expect(h.map((e) => [e.id, e.by])).toEqual([
+      ["d2", `User ${owner.userId.slice(1)}`],
+      ["d1", "a former member"],
+      ["d0", undefined],
+    ]);
+    await expect(stackHistory(db, hub, client, t)).rejects.toThrow(
+      ForbiddenError
+    );
+  });
+
+  it("passes an undo through to the host and audits it as a restore", async () => {
+    const { agentId, db, owner } = await setup();
+    const { calls, hub } = fakeHub();
+    const restore = { data: true, id: "20261201T100000.000000" };
+    await deployStack(db, hub, owner, {
+      agentId,
+      planHash: "h1",
+      restore,
+      stack: "web",
+    });
+    expect(calls[0].params).toStrictEqual({
+      by: owner.userId,
+      planHash: "h1",
+      restore,
+      stack: "web",
+    });
+    const [row] = await db
+      .select()
+      .from(auditLog)
+      .where(eq(auditLog.action, "stack.restore"));
+    expect(row?.meta).toMatchObject({ restore });
+    await expect(
+      planStack(db, hub, owner, {
+        agentId,
+        restore: { data: false, id: "../x" },
+        stack: "web",
+      })
+    ).rejects.toThrow("Invalid");
+  });
+
+  it("lets anyone who sees a stack read its updates, and only deployers change them", async () => {
+    const { agentId, db, owner } = await setup();
+    const client = await makeActor(db, "client", owner.orgId);
+    const { calls, hub } = fakeHub();
+    const t = { agentId, stack: "web" };
+    await stackUpdates(db, hub, client, t);
+    await expect(stackUpdates(db, hub, client, t, true)).rejects.toThrow(
+      ForbiddenError
+    );
+    await expect(
+      pullUpdates(db, hub, client, { ...t, services: ["app"] })
+    ).rejects.toThrow(ForbiddenError);
+    const policy = { auto: true, minAge: "24h", window: "03:00-05:00" };
+    await setUpdatePolicy(db, hub, owner, { ...t, policy });
+    await expect(
+      setUpdatePolicy(db, hub, owner, {
+        ...t,
+        policy: { ...policy, window: "3am" },
+      })
+    ).rejects.toThrow("HH:MM");
+    expect(calls.map((c) => [c.method, c.params])).toStrictEqual([
+      ["updates", { stack: "web" }],
+      ["updates.policy", { policy, stack: "web" }],
+    ]);
+    const [row] = await db
+      .select()
+      .from(auditLog)
+      .where(eq(auditLog.action, "stack.auto-update"));
+    expect(row?.meta).toStrictEqual(policy);
+  });
+
+  it("streams a deploy's output to those who may read logs", async () => {
+    const { agentId, db, owner } = await setup();
+    const viewer = await makeActor(db, "viewer", owner.orgId);
+    const client = await makeActor(db, "client", owner.orgId);
+    const { calls, hub } = fakeHub();
+    const req = {
+      agentId,
+      method: "deploy",
+      stack: "web",
+      wait: true,
+    } as const;
+    await expect(streamTicket(db, hub, viewer, req)).resolves.toBe("t1");
+    await expect(streamTicket(db, hub, client, req)).rejects.toThrow(
+      ForbiddenError
+    );
+    await expect(
+      streamTicket(db, hub, viewer, { ...req, stack: "../x" })
+    ).rejects.toThrow("Stack names");
+    expect(calls).toStrictEqual([
+      { agentId, method: "deploy", params: { stack: "web", wait: true } },
+    ]);
   });
 });
