@@ -6,7 +6,7 @@ A Docker Compose manager for people who run servers for other people. The panel 
 
 - **Every host in one place.** An agent on each Docker host dials the panel, so hosts behind NAT need no open ports.
 - **Plan before you deploy.** Edit `compose.yaml` and `.env` in the browser, see what changes, which containers get recreated and how much data gets snapshotted.
-- **Undo, data included.** Each deploy snapshots the stack's volumes and bind directories, then watches the new containers. If one fails or turns unhealthy, the old files, images and data come back. Even if the agent crashes halfway.
+- **Undo, data included.** Each deploy snapshots the stack's volumes and the bind directories inside its folder, then watches the new containers. If one fails or turns unhealthy, the old files, images and data come back. Even if the agent crashes halfway.
 - **Undo later, too.** Every deploy is in the stack's history, and one that turns out bad an hour on can be undone, with its data if you ask.
 - **Updates that undo themselves.** The host notices newer images, and can install them in a night window by itself. A bad one rolls back and is never tried again.
 - **Alerts** on rollbacks, updates, unhealthy containers and offline hosts: Telegram, Discord, Slack, ntfy, webhooks or email.

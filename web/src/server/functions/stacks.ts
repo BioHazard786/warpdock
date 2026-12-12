@@ -12,8 +12,17 @@ import {
   planInput,
   streamInput,
   deployStack,
+  checkGit,
+  gitLinkInput,
+  gitState,
+  linkGit,
+  listProposals,
   listStacks,
   planStack,
+  proposalDetail,
+  proposalInput,
+  rejectProposal,
+  unlinkGit,
   stackAction,
   stackFiles,
   stackHistory,
@@ -103,3 +112,38 @@ export const streamTicketFn = createServerFn({ method: "POST" })
   .middleware([actorMiddleware])
   .validator(typed(streamInput))
   .handler(({ context, data }) => streamTicket(db, hub, context.actor, data));
+
+export const listProposalsFn = createServerFn({ method: "GET" })
+  .middleware([actorMiddleware])
+  .validator(typed(target))
+  .handler(({ context, data }) => listProposals(db, hub, context.actor, data));
+
+export const proposalDetailFn = createServerFn({ method: "GET" })
+  .middleware([actorMiddleware])
+  .validator(typed(proposalInput))
+  .handler(({ context, data }) => proposalDetail(db, hub, context.actor, data));
+
+export const rejectProposalFn = createServerFn({ method: "POST" })
+  .middleware([actorMiddleware])
+  .validator(typed(proposalInput))
+  .handler(({ context, data }) => rejectProposal(db, hub, context.actor, data));
+
+export const gitStateFn = createServerFn({ method: "GET" })
+  .middleware([actorMiddleware])
+  .validator(typed(target))
+  .handler(({ context, data }) => gitState(db, hub, context.actor, data));
+
+export const linkGitFn = createServerFn({ method: "POST" })
+  .middleware([actorMiddleware])
+  .validator(typed(gitLinkInput))
+  .handler(({ context, data }) => linkGit(db, hub, context.actor, data));
+
+export const checkGitFn = createServerFn({ method: "POST" })
+  .middleware([actorMiddleware])
+  .validator(typed(target))
+  .handler(({ context, data }) => checkGit(db, hub, context.actor, data));
+
+export const unlinkGitFn = createServerFn({ method: "POST" })
+  .middleware([actorMiddleware])
+  .validator(typed(target))
+  .handler(({ context, data }) => unlinkGit(db, hub, context.actor, data));

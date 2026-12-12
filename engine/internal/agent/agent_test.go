@@ -66,6 +66,9 @@ func (f *fakeOps) Deploy(_ context.Context, s string, _ map[string][]byte, hash 
 	if o.Restore != nil {
 		f.record(fmt.Sprintf("restore %s %t", o.Restore.ID, o.Restore.Data))
 	}
+	if o.Proposal != "" {
+		f.record("proposal " + o.Proposal)
+	}
 	if s == "slow" {
 		<-f.slow
 	}
@@ -107,6 +110,42 @@ func (f *fakeOps) Action(_ context.Context, s, op string) error {
 }
 func (f *fakeOps) ContainerAction(_ context.Context, id, op string) error {
 	f.record("container " + id + " " + op)
+	return nil
+}
+func (f *fakeOps) PlanProposal(_ context.Context, s, id string) (*stack.Plan, error) {
+	f.record("plan proposal " + s + " " + id)
+	return &stack.Plan{Stack: s, Hash: "p"}, nil
+}
+func (f *fakeOps) Proposals(s string) ([]stack.Proposal, error) {
+	return []stack.Proposal{{ID: "p1", Source: "git", Commit: "c0ffee"}}, nil
+}
+func (f *fakeOps) ProposalFiles(s, id string) (*stack.ProposalDetail, error) {
+	return &stack.ProposalDetail{Proposal: &stack.Proposal{ID: id}, Files: map[string]string{"compose.yaml": "x"}}, nil
+}
+func (f *fakeOps) Reject(s, id string) error {
+	f.record("reject " + s + " " + id)
+	return nil
+}
+func (f *fakeOps) GitState(s string) (*stack.GitState, error) {
+	if s == "plain" {
+		return nil, nil
+	}
+	return &stack.GitState{GitSource: stack.GitSource{URL: "git@example.com:a/b.git"}, PublicKey: "ssh-ed25519 AAAA"}, nil
+}
+func (f *fakeOps) GitLink(s string, src stack.GitSource) (*stack.GitState, error) {
+	f.record(fmt.Sprintf("link %s %s %s %s %s %s", s, src.URL, src.Branch, src.Path, src.Mode, src.Interval))
+	return f.GitState(s)
+}
+func (f *fakeOps) GitCheck(_ context.Context, s string, force bool) (*stack.GitState, error) {
+	f.record(fmt.Sprintf("git check %s %t", s, force))
+	return f.GitState(s)
+}
+func (f *fakeOps) Hook(_ context.Context, s, mode string) error {
+	f.record("hook " + s + " " + mode)
+	return nil
+}
+func (f *fakeOps) GitUnlink(s string) error {
+	f.record("unlink " + s)
 	return nil
 }
 func (f *fakeOps) ContainerClient(context.Context, string) (*client.Client, error) {
@@ -216,6 +255,47 @@ func TestCalls(t *testing.T) {
 	call(t, srv, "deploy", `{"stack":"app","planHash":"r","restore":{"id":"d0","data":true}}`)
 	if got := ops.calls[len(ops.calls)-1]; got != "restore d0 true" {
 		t.Errorf("restore not passed on: %v", ops.calls)
+	}
+	for _, c := range [][3]string{
+		{"proposals", `{"stack":"app"}`, `{"result":{"proposals":[{"id":"p1","source":"git","commit":"c0ffee"`},
+		{"proposal", `{"stack":"app","id":"p1"}`, `"files":{"compose.yaml":"x"}`},
+		{"proposals.reject", `{"stack":"app","id":"p1"}`, `{"result":{}}`},
+		{"plan", `{"stack":"app","proposal":"p1"}`, `"hash":"p"`},
+		{"deploy", `{"stack":"app","planHash":"p","proposal":"p1"}`, `"outcome":"deployed"`},
+	} {
+		if code, body := call(t, srv, c[0], c[1]); code != 200 || !strings.Contains(body, c[2]) {
+			t.Errorf("%s: %d %s", c[0], code, body)
+		}
+	}
+	if got := strings.Join(ops.calls[len(ops.calls)-4:], "|"); got != "reject app p1|plan proposal app p1|deploy app p |proposal p1" {
+		t.Errorf("proposal calls: %s", got)
+	}
+	for _, c := range [][3]string{
+		{"git", `{"stack":"app"}`, `"publicKey":"ssh-ed25519 AAAA"`},
+		{"git", `{"stack":"plain"}`, `{"result":null}`},
+		{"git.link", `{"stack":"app","url":"git@example.com:a/b.git","branch":"main","path":"deploy","mode":"auto","interval":"10m"}`, `"url":"git@example.com:a/b.git"`},
+		{"git.check", `{"stack":"app"}`, `"publicKey"`},
+		{"git.unlink", `{"stack":"app"}`, `{"result":{}}`},
+	} {
+		if code, body := call(t, srv, c[0], c[1]); code != 200 || !strings.Contains(body, c[2]) {
+			t.Errorf("%s: %d %s", c[0], code, body)
+		}
+	}
+	if got := strings.Join(ops.calls[len(ops.calls)-3:], "|"); got != "link app git@example.com:a/b.git main deploy auto 10m|git check app true|unlink app" {
+		t.Errorf("git calls: %s", got)
+	}
+	if code, body := call(t, srv, "hook", `{"stack":"app","mode":"auto"}`); code != 200 || ops.calls[len(ops.calls)-1] != "hook app auto" {
+		t.Errorf("hook: %d %s", code, body)
+	}
+	for _, params := range []string{`{"stack":"app","proposal":"p1","files":{}}`, `{"stack":"app","proposal":"p1","restore":{"id":"d0"}}`} {
+		if code, _ := call(t, srv, "plan", params); code != 502 {
+			t.Errorf("plan %s: %d", params, code)
+		}
+	}
+	for _, m := range []string{"proposal", "proposals.reject"} {
+		if code, _ := call(t, srv, m, `{"stack":"app"}`); code != 502 {
+			t.Errorf("%s without an id: %d", m, code)
+		}
 	}
 	if code, body := call(t, srv, "deploy", `{"stack":"broken","planHash":"h"}`); code != 502 || !strings.Contains(body, "policy") {
 		t.Errorf("failed deploy: %d %s", code, body)

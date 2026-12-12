@@ -385,11 +385,13 @@ const Channels = ({ onAdd }: { onAdd?: () => void }) => {
 };
 
 const GOOD = new Set(["update.deployed", "host.online"]);
+// Not failures: something is waiting for someone.
+const WAITING = new Set(["update.skipped", "proposal.created"]);
 const tone = (kind: string): Tone => {
   if (GOOD.has(kind)) {
     return "up";
   }
-  return kind === "update.skipped" ? "degraded" : "down";
+  return WAITING.has(kind) ? "degraded" : "down";
 };
 
 type Event = Awaited<ReturnType<typeof listEventsFn>>[number];
@@ -398,7 +400,10 @@ type Event = Awaited<ReturnType<typeof listEventsFn>>[number];
 const KIND: Record<string, string> = {
   "deploy.rolled-back": "Rolled back",
   "host.offline": "Offline",
+  "git.failed": "Git failed",
+  "hook.failed": "Hook failed",
   "host.online": "Back online",
+  "proposal.created": "To approve",
   "update.deployed": "Updated",
   "update.failed": "Update failed",
   "update.rolled-back": "Update rolled back",

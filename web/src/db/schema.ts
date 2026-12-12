@@ -95,3 +95,22 @@ export const events = sqliteTable(
   },
   (t) => [index("events_org_idx").on(t.organizationId, t.createdAt)]
 );
+
+/** A deploy hook's URL makes a stack check for new commits or images. The secret is sealed; the hub opens it. */
+export const hooks = sqliteTable(
+  "hooks",
+  {
+    agentId: text("agent_id")
+      .notNull()
+      .references(() => agents.id, { onDelete: "cascade" }),
+    createdAt: createdAt(),
+    id: id(),
+    // Hub-owned: when a call last got through.
+    lastUsedAt: integer("last_used_at", { mode: "timestamp_ms" }),
+    mode: text("mode", { enum: ["propose", "auto"] }).notNull(),
+    organizationId: orgId(),
+    secret: text("secret").notNull(),
+    stack: text("stack").notNull(),
+  },
+  (t) => [index("hooks_stack_idx").on(t.agentId, t.stack)]
+);

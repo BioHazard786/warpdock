@@ -22,7 +22,10 @@ import { ContainerTable } from "@/components/container-table";
 import { LogStream } from "@/components/log-stream";
 import { SimpleSelect } from "@/components/simple-select";
 import { StackEditor } from "@/components/stack-editor";
+import { StackGit } from "@/components/stack-git";
 import { StackHistory } from "@/components/stack-history";
+import { StackHooks } from "@/components/stack-hooks";
+import { StackProposals } from "@/components/stack-proposals";
 import { StackUpdates } from "@/components/stack-updates";
 import {
   EmptyState,
@@ -423,12 +426,24 @@ const StackTabs = ({
       ) : null}
       {shown.updates ? (
         <TabsContent className="pt-4" value="updates">
-          <StackUpdates agentId={agentId} canDeploy={canDeploy} stack={stack} />
+          <div className="flex flex-col gap-4">
+            <StackUpdates
+              agentId={agentId}
+              canDeploy={canDeploy}
+              stack={stack}
+            />
+            {canDeploy ? <StackHooks agentId={agentId} stack={stack} /> : null}
+          </div>
         </TabsContent>
       ) : null}
       {shown.files ? (
         // Kept mounted: unsaved edits and the plan survive a look at the logs.
-        <TabsContent className="pt-4" keepMounted value="files">
+        <TabsContent
+          className="flex flex-col gap-4 pt-4"
+          keepMounted
+          value="files"
+        >
+          <StackGit agentId={agentId} stack={stack} />
           <StackEditor agentId={agentId} stack={stack} />
         </TabsContent>
       ) : null}
@@ -550,6 +565,13 @@ const StackPage = () => {
             hostName={host.name}
             stack={stack}
           />
+          {managed ? (
+            <StackProposals
+              agentId={agentId}
+              canDeploy={canDeploy}
+              stack={stack}
+            />
+          ) : null}
           <StackTabs
             agentId={agentId}
             canDeploy={canDeploy}

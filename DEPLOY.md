@@ -13,6 +13,7 @@ Two containers run the panel and share one SQLite file. Each Docker host you man
 ```
 browser ── proxy ──► web    everything else
                  └─► hub    /agent/ws  /agent/stream/*  /stream     (WebSockets)
+                            /hooks/*                                (deploy hooks)
 web ──► hub  /internal/*    private network only, never through the proxy
 agent ──wss──► proxy ──► hub
 ```
@@ -57,7 +58,7 @@ Use [`deploy/nginx.conf.sample`](deploy/nginx.conf.sample): change the domain, a
 
 ### Anything else
 
-- `/agent/ws`, `/agent/stream/*` and `/stream` go to the hub, with WebSocket upgrade. Everything else goes to web.
+- `/agent/ws`, `/agent/stream/*` and `/stream` go to the hub, with WebSocket upgrade, and so does `/hooks/*` (plain POSTs). Everything else goes to web.
 - **Never route `/internal/*`** to the hub. Web reaches it directly; it is guarded by `WARPDOCK_INTERNAL_KEY`, but it should not be on the internet at all.
 - Let requests to web run long: a deploy request waits for the health gate (the hub allows 30 minutes).
 - Pass `Host`, and **overwrite** `X-Forwarded-For` with the real client address. Sign-in rate limits use its first entry, so a client must not be able to choose it.
@@ -141,7 +142,7 @@ A plan that breaks the policy lists each problem and the line that would allow i
 On a stack, edit `compose.yaml` and any other file (`.env` included), then **Plan**. The plan shows what changes, which containers get recreated, what breaks the policy, and how much data gets snapshotted. **Deploy** then:
 
 1. writes a journal on the host,
-2. snapshots the stack's volumes and bind directories,
+2. snapshots the stack's volumes and the bind directories inside its own folder (a bind mount of a path elsewhere on the host is never snapshotted or restored),
 3. writes the files and runs Compose,
 4. watches the new containers for the health window,
 5. on any failure, puts back the old files, images and data.
@@ -151,6 +152,27 @@ While it runs, the stack page shows what it does: pulls, the snapshot, each cont
 ### Undo
 
 On a stack's **History** tab, **Undo** on a deploy that went through puts back the files from before it and the images the stack ran then. An image the host no longer has is pulled again by its digest. Tick **Also put back the data** to restore its volumes and directories too, while the host still keeps that deploy's data snapshot: everything written since leaves them, and goes into a fresh snapshot first. An undo is a deploy like any other, planned first, health-gated and rolled back if it fails, so an undo can be undone too. Files a later deploy added are left alone.
+
+### Git stacks
+
+On a stack's **Files** tab, **Deploy from Git** links it to a branch: the repository's URL, the branch, and the folder holding its `compose.yaml` (one repository can hold many stacks). For an SSH URL the host makes a deploy key for the stack and shows its public half: add it to the repository as a **read-only deploy key** (GitHub: Settings → Deploy keys). The private key never leaves the host. Public repositories work over HTTPS with no key; URLs with passwords or tokens are refused.
+
+The host checks the branch every 5 minutes (or as set), and **Check now** checks at once. Each new commit becomes a [proposal](#proposals) that waits for someone, or, with **Deploy at once**, deploys by itself, snapshot, health gate and rollback included. A commit the policy refuses, or whose deploy fails, waits as a proposal and sends an alert. The first check records the SSH server's key; if it ever changes, checks stop until you link the stack again.
+
+Files the deployed commit has are Git's: the editor shows them read-only, and a commit that deletes one deletes it on the host. Files that are not in the repository, like `.env` with its secrets, stay the host's and stay editable. Nothing is checked out: the host reads the commit's files directly, so symlinks and submodules are refused, as are files over 1 MiB, more than 4 MiB or 500 files, and folders more than 5 deep. **Unlink** keeps the files and makes it a plain stack.
+
+### Proposals
+
+Some changes wait for a person: a commit pushed to a Git stack in **propose** mode, or new images a deploy hook pulled. The host keeps each as a **proposal**, never the panel. The stack page shows a banner for it, and the stack list a "to approve" badge. **Review** shows each file as a diff against the stack's own, **Plan it** plans it like any deploy, and **Deploy** runs it (snapshot, health gate and rollback included). **Reject** drops it. A newer commit replaces the waiting one. A proposal whose deploy rolled back keeps waiting and says why. Anyone who can see the stack sees that something waits; reviewing and deploying it needs the right to deploy, since files can hold secrets.
+
+### Deploy hooks
+
+A stack's **Updates** tab can make **deploy hooks**: URLs your CI calls after it pushes an image or a commit, so the host acts now instead of at its next check. **New hook** shows the URL and a secret, once.
+
+- **GitHub, Gitea, Forgejo**: add a webhook with the URL, content type JSON, and the secret as its secret. **GitLab**: the secret is the webhook's token.
+- **Anything else**: `curl -fsS -X POST -H "Authorization: Bearer <secret>" <url>`.
+
+On a Git stack the hook checks the branch. On another stack it pulls every newer image the stack uses, held ones included (you asked for what CI just pushed), and then, as the hook was made, proposes them for someone to approve or deploys them at once, snapshot, health gate and rollback included. A failure sends an alert. A hook can only make the host fetch what the stack already names; the request's body is ignored. Delete a hook to stop its URL working.
 
 ### Updates
 
@@ -166,11 +188,42 @@ Private registries: log in on the host (`docker login`) and add `-v /root/.docke
 
 Every deploy is recorded on the host, in `WARPDOCK_DATA_DIR`: what changed, who ran it, how it ended, its output, and the stack's files from before it. The newest three of each stack also keep their data snapshot and what a rolled-back version left behind: its volumes as archives there, its bind directories renamed to `.<name>.failed-<deploy>` next to the original (and those an undo replaced, to `.<name>.replaced-<deploy>`). Older deploys lose their data; after twenty, the record goes too.
 
-`compose.yaml` is read like the `docker compose` CLI does, `COMPOSE_PROFILES` in `.env` included, except that `include`, `build`, `extends` from another file, `label_file` and `compose.override.yaml` are refused.
+`compose.yaml` is read like the `docker compose` CLI does: `COMPOSE_PROFILES` in `.env` and `compose.override.yaml` included. `include` works for files directly in the stack directory (`include: [db.yaml]`); a service, volume or network declared in two of them is an error. Refused: includes from subdirectories or elsewhere, `build`, `extends` from another file and `label_file`.
+
+Files can sit in subfolders (`conf/nginx.conf`, up to 5 deep); type the path when adding one. Folders that a container mounts read-write, like `./data:/var/lib/postgresql/data`, hold its data: they are not listed and a deploy won't write into them. Mount config folders `:ro` to keep them editable.
 
 A stack's **Containers** show each running one's CPU, memory and network over the last three minutes, the ports it publishes, and links to the sites its Traefik or Caddy labels route to it. **Logs** can follow all containers at once, merged by time, and search them.
 
-Stacks started outside Warpdock (no directory under the stacks root) are listed read-only.
+Stacks started outside Warpdock (no directory under the stacks root) are listed read-only, until you adopt them.
+
+### Adopting existing stacks
+
+`adopt` brings a Compose project you started some other way (`docker compose up`, Portainer, a script) under Warpdock without restarting it. List the projects Warpdock does not manage yet, with the directory each was started from:
+
+```bash
+docker exec warpdock-agent /warpdock-agent adopt
+```
+
+Then adopt one. The agent container only sees the stacks root, so run a one-off agent with the project's directory mounted at the same path:
+
+```bash
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+  -v /opt/stacks:/opt/stacks -v /var/lib/warpdock:/var/lib/warpdock -v /etc/warpdock:/etc/warpdock:ro \
+  -v /home/me/myapp:/home/me/myapp:ro \
+  ghcr.io/biohazard786/warpdock-agent:latest adopt myapp /home/me/myapp
+```
+
+(Or run the `warpdock-agent` binary on the host: `warpdock-agent adopt myapp /home/me/myapp`.)
+
+It copies the files Compose reads (`compose.yaml`, the override, includes, `.env`, `env_file`s) to `/opt/stacks/myapp`, keeping the **project name**, so named volumes like `myapp_db` carry over. Bind mounts of the old directory (`./data:/data`) are rewritten to their absolute paths, so the data stays where it is and the containers' configuration does not change. It then plans the stack and prints:
+
+- whether the first deploy recreates anything (normally nothing),
+- the folders that are **not snapshotted**: rewritten binds are outside the stack directory, so a rollback or undo restores the stack's files, images and named volumes but leaves what is in them. Back them up yourself,
+- the `policy.yaml` lines the stack needs, ready to paste: the binds outside the stack directory, any capabilities, devices and so on. Add them, restart the agent, and the panel manages the stack from then on.
+
+It never deploys and never touches the old directory. It refuses a name that already has a directory under the stacks root, a compose file with `build`, and bind paths written through variables (`${DIR}/data`), which would otherwise move. Keep the old directory: the stack's data still lives there.
+
+Portainer keeps a stack's files in its data volume, under `compose/<id>`; `adopt` says so for such stacks. Mount that directory instead.
 
 ## 7. Alerts
 
@@ -231,7 +284,7 @@ cp .env.example .env
 cd web && bun install && cd ..
 ```
 
-Set the two secrets, `WARPDOCK_PUBLIC_URL=http://localhost:3000` and `WARPDOCK_DB_PATH` to an absolute path both processes can reach. Then, in separate terminals, `make dev-web`, `make dev-hub`, and (with a token from **Hosts** in `.env`) `make dev-agent`. The Vite dev server forwards agent and stream WebSockets to the hub.
+Set the two secrets, `WARPDOCK_PUBLIC_URL=http://localhost:3000` and `WARPDOCK_DB_PATH` to an absolute path both processes can reach. Then, in separate terminals, `make dev-web`, `make dev-hub`, and (with a token from **Hosts** in `.env`) `make dev-agent`. The Vite dev server forwards agent and stream WebSockets, and deploy hooks, to the hub.
 
 After editing `web/src/db/schema.ts`, run `cd web && bun run db:generate`, and keep `protocol/schema.sql` in step with the `agents` table. `make test` runs the unit tests; `make test-docker` runs the guard, deploy and agent tests against your Docker daemon (a few minutes; it creates and removes throwaway containers).
 

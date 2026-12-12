@@ -3,6 +3,9 @@ package hub
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"github.com/BioHazard786/warpdock/engine/internal/notify"
 	"github.com/BioHazard786/warpdock/engine/internal/secrets"
@@ -362,5 +365,72 @@ func TestTestChannel(t *testing.T) {
 	}
 	if code, _ := internal(t, srv, "POST", "/internal/channels/nope/test", ""); code != 404 {
 		t.Errorf("unknown channel: %d", code)
+	}
+}
+
+func TestHook(t *testing.T) {
+	_, srv, s := setup(t)
+	sealed, _ := secrets.New(key).Seal("hook-secret")
+	s.DB.Exec(`INSERT INTO hooks (id, organization_id, agent_id, stack, mode, secret, created_at) VALUES ('hk1', 'org', 'agent-one', 'web', 'auto', ?, 0)`, sealed)
+	post := func(id string, body string, h http.Header) int {
+		req, _ := http.NewRequest("POST", srv.URL+"/hooks/"+id, strings.NewReader(body))
+		for k, v := range h {
+			req.Header[k] = v
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res.StatusCode
+	}
+	body := `{"ref":"refs/heads/main"}`
+	mac := hmac.New(sha256.New, []byte("hook-secret"))
+	mac.Write([]byte(body))
+	github := http.Header{"X-Hub-Signature-256": {"sha256=" + hex.EncodeToString(mac.Sum(nil))}}
+	if code := post("hk1", body, github); code != 503 {
+		t.Errorf("agent offline: %d", code)
+	}
+
+	release := make(chan struct{})
+	calls := make(chan string, 10)
+	agent(t, srv, "wda_one", func(f proto.Frame) proto.Frame {
+		calls <- f.Method + " " + string(f.Params)
+		<-release
+		return proto.Frame{Result: json.RawMessage(`{}`)}
+	})
+	for name, c := range map[string]struct {
+		id, body string
+		h        http.Header
+		want     int
+	}{
+		"unknown hook":  {"nope", body, github, 401},
+		"bad signature": {"hk1", body, http.Header{"X-Hub-Signature-256": {"sha256=00"}}, 401},
+		"no signature":  {"hk1", body, nil, 401},
+		"wrong bearer":  {"hk1", body, bearer("nope"), 401},
+		"too large":     {"hk1", strings.Repeat("x", 1<<20+1), bearer("hook-secret"), 413},
+		"github hmac":   {"hk1", body, github, 202},
+		"gitlab token":  {"hk1", body, http.Header{"X-Gitlab-Token": {"hook-secret"}}, 202},
+		"bearer":        {"hk1", "", bearer("hook-secret"), 202},
+		"body tampered": {"hk1", body + " ", github, 401},
+	} {
+		if code := post(c.id, c.body, c.h); code != c.want {
+			t.Errorf("%s: %d, want %d", name, code, c.want)
+		}
+	}
+	// Three accepted while the first runs: one call now, and one more after it for the rest.
+	if got := <-calls; got != `hook {"stack":"web","mode":"auto"}` {
+		t.Errorf("call %s", got)
+	}
+	close(release)
+	<-calls
+	time.Sleep(100 * time.Millisecond)
+	if len(calls) != 0 {
+		t.Errorf("%d more calls; hooks in flight should coalesce", len(calls))
+	}
+	var used int64
+	s.DB.QueryRow(`SELECT coalesce(last_used_at, 0) FROM hooks WHERE id = 'hk1'`).Scan(&used)
+	if used == 0 {
+		t.Error("last_used_at not written")
 	}
 }

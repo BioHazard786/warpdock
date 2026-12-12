@@ -44,6 +44,9 @@ type Entry struct {
 	Changes  []Change  `json:"changes"`
 	Files    []string  `json:"files"` // the files the deploy wrote
 	Data     bool      `json:"data"`  // the data from before the deploy is still on the host
+	Commit   string    `json:"commit,omitempty"`
+	Message  string    `json:"message,omitempty"`
+	Proposal string    `json:"proposal,omitempty"`
 }
 
 // History lists a stack's deploys, newest first. Snapshots without a manifest (made before
@@ -67,7 +70,8 @@ func (m *Manager) History(stack string) ([]Entry, error) {
 			continue
 		}
 		e := Entry{ID: mf.ID, Outcome: mf.Outcome, Reason: mf.Reason, Trigger: mf.Trigger, By: mf.By,
-			Started: mf.Started, Finished: mf.Finished, Changes: orEmpty(mf.Changes), Files: []string{}}
+			Started: mf.Started, Finished: mf.Finished, Changes: orEmpty(mf.Changes), Files: []string{},
+			Commit: mf.Commit, Message: mf.Message, Proposal: mf.Proposal}
 		for name := range mf.Files {
 			e.Files = append(e.Files, name)
 		}
@@ -119,13 +123,16 @@ func (m *Manager) finish(j *journal, outcome string) {
 		m.notify("update.deployed", j.Stack, j.ID, "%s was updated: %s", j.Stack, strings.Join(slices.Sorted(maps.Keys(j.Pulled)), ", "))
 	}
 	// Auto-update never installs again what rolled back or was undone.
-	if j.Trigger == "update" && outcome == "rolled-back" {
+	if j.Pulled != nil && outcome == "rolled-back" {
 		m.hold(j.Stack, j.Pulled)
 	}
 	if j.Trigger == "restore" && outcome == "deployed" {
-		if undone, err := readManifest(filepath.Join(m.DataDir, "snapshots", j.Stack, j.Undid)); err == nil && undone.Trigger == "update" {
+		if undone, err := readManifest(filepath.Join(m.DataDir, "snapshots", j.Stack, j.Undid)); err == nil && undone.Pulled != nil {
 			m.hold(j.Stack, undone.Pulled)
 		}
+	}
+	if j.Proposal != "" {
+		m.settle(j, outcome)
 	}
 	m.prune(j.Stack)
 }

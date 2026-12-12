@@ -1,9 +1,9 @@
 # Caddy in front of docker compose. Ports are WARPDOCK_PORT (3000) and WARPDOCK_HUB_PORT (8080).
 # Replace dock.example.com with your dashboard host (the same as WARPDOCK_PUBLIC_URL).
 dock.example.com {
-	# Agents (control socket and streams) and browser log streams go to the hub.
+	# Agents (control socket and streams), browser log streams and deploy hooks go to the hub.
 	# Nothing else may: the hub's /internal/* API must stay unreachable from outside.
-	@hub path /agent/ws /agent/stream/* /stream
+	@hub path /agent/ws /agent/stream/* /stream /hooks/*
 	handle @hub {
 		reverse_proxy 127.0.0.1:8080
 	}

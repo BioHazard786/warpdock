@@ -325,6 +325,57 @@ func (m *Manager) Pull(ctx context.Context, stack string, services []string) err
 	return err
 }
 
+// Hook answers a deploy hook. A Git stack checks its repository, in its own mode. Another stack
+// pulls every newer image, held ones included (whoever calls the hook means what CI just
+// pushed), and proposes them, or in auto mode deploys them in the background.
+func (m *Manager) Hook(ctx context.Context, stack, mode string) error {
+	if mode != "propose" && mode != "auto" {
+		return fmt.Errorf("unknown hook mode %q", mode)
+	}
+	if st, err := m.GitState(stack); err != nil || st != nil {
+		if err == nil {
+			_, err = m.GitCheck(ctx, stack, false) // alerts git.failed itself
+		}
+		return err
+	}
+	if err := m.changeable(stack); err != nil {
+		return err
+	}
+	err := m.hookPull(ctx, stack, mode)
+	if err != nil {
+		m.notify("hook.failed", stack, "", "A deploy hook for %s failed: %s", stack, err)
+	}
+	return err
+}
+
+func (m *Manager) hookPull(ctx context.Context, stack, mode string) error {
+	u, err := m.Check(ctx, stack)
+	if err != nil {
+		return err
+	}
+	if u.Error != "" {
+		return errors.New(u.Error)
+	}
+	pull := map[string]string{} // service → digest
+	for _, up := range u.Updates {
+		pull[up.Service] = up.Latest
+	}
+	if len(pull) == 0 {
+		return nil
+	}
+	if err := m.Pull(ctx, stack, slices.Sorted(maps.Keys(pull))); err != nil {
+		return fmt.Errorf("pulling: %w", err)
+	}
+	p, err := m.propose(stack, Proposal{Source: "hook", Pulled: pull}, map[string][]byte{}, mode == "propose")
+	if err != nil {
+		return err
+	}
+	if mode == "auto" {
+		go m.applyProposal(context.WithoutCancel(ctx), stack, p)
+	}
+	return nil
+}
+
 // hold keeps auto-update from installing these digests again.
 func (m *Manager) hold(stack string, digests map[string]string) {
 	if len(digests) == 0 {

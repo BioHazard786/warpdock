@@ -10,7 +10,7 @@ browser ── web ──(internal HTTP)── hub ◀──(WebSocket, agent di
 ## 1. Database
 
 - Web owns the schema (Drizzle). The hub needs the tables in [`schema.sql`](schema.sql) exactly, and refuses to start without `agents`.
-- The hub writes `agents.last_seen_at` and `events`, and reads `channels`. Timestamps are unix milliseconds.
+- The hub writes `agents.last_seen_at`, `events` and `hooks.last_used_at`, and reads `channels` and `hooks`. Timestamps are unix milliseconds.
 
 ## 2. Agent token
 
@@ -33,7 +33,7 @@ JSON text frames, at most 8 MiB:
 | event | agent → hub | `{"type":"event","event":{"id","kind","stack"?,"container"?,"deploy"?,"text","at"}}` |
 | ack | hub → agent | `{"type":"ack","id":"<event id>"}`, once the event is stored. Until then the agent keeps it on disk and sends it again after reconnecting; the hub stores each `<agent>/<id>` once. |
 
-Event kinds: `deploy.rolled-back`, `deploy.stuck`, `update.deployed`, `update.rolled-back`, `update.skipped`, `update.failed`, `container.unhealthy`, `container.crashing` from agents; `host.offline` (gone for 2 minutes) and `host.online` made by the hub.
+Event kinds: `deploy.rolled-back`, `deploy.stuck`, `update.deployed`, `update.rolled-back`, `update.skipped`, `update.failed`, `container.unhealthy`, `container.crashing`, `proposal.created`, `git.failed`, `hook.failed` from agents; `host.offline` (gone for 2 minutes) and `host.online` made by the hub.
 
 While an agent is connected the hub writes `agents.last_seen_at` every 20 s. A newer connection with the same token replaces the older one.
 
@@ -43,13 +43,21 @@ Parameters are checked by the agent; its guard and the host's `policy.yaml` deci
 
 | Method | Params | Result |
 |---|---|---|
-| `inventory` | `{}` | `{"stacks":[{"name","managed","workingDir","updates"?,"containers":[{"id","name","service","image","state","health","ports"?:["8080→80/tcp"],"urls"?:["https://…"]}]}]}`. `managed` stacks have a directory under the agent's stacks root; the others were started by something else and are read-only. `updates`: newer images waiting. `urls`: sites Traefik or caddy-docker-proxy labels route to the container. |
+| `inventory` | `{}` | `{"stacks":[{"name","managed","workingDir","updates"?,"proposals"?,"containers":[{"id","name","service","image","state","health","ports"?:["8080→80/tcp"],"urls"?:["https://…"]}]}]}`. `managed` stacks have a directory under the agent's stacks root; the others were started by something else and are read-only. `updates`: newer images waiting. `proposals`: proposals waiting for a human. `urls`: sites Traefik or caddy-docker-proxy labels route to the container. |
 | `host` | `{}` | `{"name","os","arch","docker","version","readOnly","cpus","cpuPercent","load":[1m,5m,15m],"memTotal","memUsed","diskTotal","diskUsed","uptime"}`: bytes, seconds; the disk is the one the stacks are on |
-| `files` | `{"stack"}` | `{"files":{"compose.yaml":"…",".env":"…"}}`: regular files directly in the stack directory, up to 1 MiB each and 4 MiB in all |
-| `plan` | `{"stack","files"?,"restore"?}` | `engine/internal/stack.Plan`. Without `files` it plans the files on disk (drift check). With `restore: {"id","data"}` (never with `files`) it plans undoing deploy `id` of the history: the files from before it, the images the stack ran then, and with `data` its volumes and directories. |
-| `deploy` | `{"stack","files"?,"planHash","skipSnapshot"?,"by"?,"restore"?}` | `{"id","outcome":"deployed"\|"rolled-back","reason"?}`. Runs to the end even if the connection drops. `by` is the panel's user ID, kept in the history. |
+| `files` | `{"stack"}` | `{"files":{"compose.yaml":"…","conf/app.env":"…"}}`: the stack's text files, subdirectories included, up to 1 MiB each, 4 MiB and 500 files in all. Left out: symlinks, `.git`, directories rollbacks set aside, and directories a container bind-mounts read-write (its data). |
+| `plan` | `{"stack","files"?,"restore"?,"proposal"?}` | `engine/internal/stack.Plan`. Without `files` it plans the files on disk (drift check). With `restore: {"id","data"}` (never with `files`) it plans undoing deploy `id` of the history: the files from before it, the images the stack ran then, and with `data` its volumes and directories. With `proposal: id` (alone) it plans that proposal's files. |
+| `deploy` | `{"stack","files"?,"planHash","skipSnapshot"?,"by"?,"restore"?,"proposal"?}` | `{"id","outcome":"deployed"\|"rolled-back","reason"?}`. Runs to the end even if the connection drops. `by` is the panel's user ID, kept in the history. A deployed proposal is gone afterwards; one that rolled back stays, with its outcome. |
 | `deploy.status` | `{"stack"}` | `{"running":bool,"last"?:{…deploy result},"error"?}`. After an agent restart, `last` is the newest history entry. |
-| `history` | `{"stack"}` | `{"deploys":[{"id","outcome":"deployed"\|"rolled-back"\|"interrupted","reason"?,"trigger":"deploy","by"?,"started","finished","changes":[…plan changes],"files":[names the deploy wrote],"data":bool}]}`, newest first, at most 20. `data`: the volumes and directories from before the deploy are still kept. `interrupted`: the agent stopped before changing anything. |
+| `history` | `{"stack"}` | `{"deploys":[{"id","outcome":"deployed"\|"rolled-back"\|"interrupted","reason"?,"trigger":"deploy"\|"restore"\|"update"\|"git"\|"hook","by"?,"commit"?,"message"?,"proposal"?,"started","finished","changes":[…plan changes],"files":[names the deploy wrote],"data":bool}]}`, newest first, at most 20. `data`: the volumes and directories from before the deploy are still kept. `interrupted`: the agent stopped before changing anything. `commit`, `message`: a Git deploy's commit and its first line. |
+| `proposals` | `{"stack"}` | `{"proposals":[{"id","source":"git"\|"hook","commit"?,"message"?,"author"?,"created","files":[names],"deletes"?:[names],"outcome"?,"reason"?}]}`, newest first. A proposal is a set of files waiting on the host for a human; a newer one from the same source replaces it, and a stack keeps at most 10. |
+| `proposal` | `{"stack","id"}` | The same entry with `"files":{"name":"text"}` and `"binary"?:[names]` for files that are not UTF-8. |
+| `proposals.reject` | `{"stack","id"}` | `{}`. The host deletes it. |
+| `git` | `{"stack"}` | `null` for a plain stack, else `{"url","branch","path"?,"mode":"propose"\|"auto","interval"?,"publicKey","hostKey"?,"seen"?,"deployed"?,"tracked":[names],"checked","error"?}`. `publicKey`: the host's deploy key for the stack (`ssh-ed25519 …`); its private half never leaves the host. `hostKey`: the SSH server's key fingerprint, trusted on first use. `tracked`: the files of the commit deployed last, which `plan` and `deploy` with `files` refuse to change. |
+| `git.link` | `{"stack","url","branch","path"?,"mode","interval"?}` | Same. Links the stack, or changes its link; the first link makes the key and the stack directory. `url`: `ssh://…`, `user@host:path` or `https://` with no credentials. `interval`: `1m` to `24h`, default `5m`. Reaches no server. |
+| `git.check` | `{"stack"}` | Same, after fetching. A new commit (or, asked like this, the branch's head when it neither runs nor waits) becomes a proposal from source `git`; in `auto` mode the host then deploys it in the background. The host also checks by itself every `interval`. |
+| `git.unlink` | `{"stack"}` | `{}`. The files stay; the key, the Git state and Git's waiting proposals go. |
+| `hook` | `{"stack","mode":"propose"\|"auto"}` | `{}`, once the work is done but a deploy, which runs in the background. A deploy hook was called (§7). A Git stack runs `git.check` (without forcing), in its own mode. Another stack checks its images, pulls every newer one (held ones included) and makes a proposal from source `hook` that records them; in `auto` mode the host then deploys it. A deploy of it that rolls back holds those images, as an update's does. |
 | `updates` | `{"stack"}` | `{"policy":{"auto","window","minAge"},"checked","error"?,"updates":[{"service","image","current","latest","since","held"}],"held":[digests],"last"?:{"at","outcome","detail"?,"deploy"?}}`: what the host last found; asks no registry. `held`: an update that rolled back or was undone, which auto-update skips. |
 | `updates.check` | `{"stack"}` | Same, after asking the registries (one lookup per image). |
 | `updates.pull` | `{"stack","services":[…]}` | Same. Pulls the newest image for those services; nothing restarts until the next deploy, whose plan lists them. |
@@ -57,7 +65,7 @@ Parameters are checked by the agent; its guard and the host's `policy.yaml` deci
 | `action` | `{"stack","op":"start"\|"stop"\|"restart"\|"down"}` | `{}`. `down` keeps volumes. |
 | `container` | `{"container","op":"start"\|"stop"\|"restart"}` | `{}`. Only containers of a stack. |
 
-`files` values are UTF-8 text. File names are plain names in the stack directory (no `/`).
+`files` values are UTF-8 text. File names are relative slash paths inside the stack directory, at most 5 deep, with no `..`, `.git` or set-aside directory in them. A plan refuses files inside a directory a container bind-mounts read-write.
 
 ## 4. Hub internal API (web → hub)
 
@@ -65,7 +73,7 @@ Parameters are checked by the agent; its guard and the host's `policy.yaml` deci
 
 - `POST /internal/channels/{id}/test` sends a test alert: `200`, `404`, or `502 {"error"}` when delivery failed.
 - `GET /internal/agents` → `{"agents":[{"id","hello":{…},"connectedAt"}]}`: connected agents.
-- `POST /internal/agents/{id}/call` with `{"method","params"}` → `200 {"result":…}`, `502 {"error"}` when the agent refused, `413` when the call does not fit in a frame, `503` when it is offline, `504` on timeout. Timeouts: `deploy` 30 min, `plan` 10 min, `action` and `container` 5 min, others 1 min.
+- `POST /internal/agents/{id}/call` with `{"method","params"}` → `200 {"result":…}`, `502 {"error"}` when the agent refused, `413` when the call does not fit in a frame, `503` when it is offline, `504` on timeout. Timeouts: `deploy`, `updates.pull` and `hook` 30 min, `updates.check` and `git.check` 5 min, `plan` 10 min, `action` and `container` 5 min, others 1 min.
 - `POST /internal/streams` with `{"agent","method":"logs"|"exec"|"deploy"|"stats","params"}` → `{"ticket"}`, valid once, for 30 s.
 
 ## 5. Streams
@@ -104,3 +112,10 @@ A webhook gets `{"kind","title","body","host"?,"stack"?,"url","timestamp"}` with
 
 The hub refuses to connect to private, loopback and link-local addresses, checked after DNS, and follows no redirects. SMTP is the operator's own setting and may be local.
 
+## 7. Deploy hooks: `POST /hooks/{id}`
+
+Public, routed to the hub by the proxy. Web creates the `hooks` row: a random 32-byte secret, shown once and stored sealed like a channel's (§6), and the stack and mode it is for.
+
+- The body is read up to 1 MiB (`413` past it) and otherwise ignored: a hook can only make the host check sources the stack already has, never send it files.
+- Accepted credentials: `X-Hub-Signature-256: sha256=<hex HMAC-SHA256 of the raw body>` (GitHub, Gitea, Forgejo), `X-Gitlab-Token: <secret>`, or `Authorization: Bearer <secret>`, compared in constant time. An unknown hook and a bad credential both get `401`.
+- `503` when the agent is offline; otherwise `202` at once. The hub then calls the agent's `hook` method (§3) and writes `last_used_at`. While one call runs, further requests for the same hook coalesce into a single call after it.

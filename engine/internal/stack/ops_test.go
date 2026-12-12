@@ -20,10 +20,12 @@ func TestFilesLeavesOutTheLargestFirst(t *testing.T) {
 
 func TestFiles(t *testing.T) {
 	root := write(t, map[string]string{
-		"compose.yaml": "services: {}\n",
-		".env":         "A=1\n",
-		"escape.env":   "->/etc/hostname",
-		"data/x":       "not top level",
+		"compose.yaml":     "services: {}\n",
+		".env":             "A=1\n",
+		"escape.env":       "->/etc/hostname",
+		"conf/nginx.conf":  "server {}\n",
+		".git/config":      "[core]\n",
+		".data.failed-1/x": "left by a rollback\n",
 	})
 	os.WriteFile(filepath.Join(root, "app", "big.bin"), []byte(strings.Repeat("x", 1<<20+1)), 0o644)
 	os.WriteFile(filepath.Join(root, "app", "blob"), []byte{0xff, 0xfe}, 0o644)
@@ -32,7 +34,7 @@ func TestFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || got["compose.yaml"] != "services: {}\n" || got[".env"] != "A=1\n" {
+	if len(got) != 3 || got["compose.yaml"] != "services: {}\n" || got[".env"] != "A=1\n" || got["conf/nginx.conf"] != "server {}\n" {
 		t.Errorf("got %v", got)
 	}
 	if got, err := m.Files("fresh"); err != nil || len(got) != 0 {
@@ -40,5 +42,28 @@ func TestFiles(t *testing.T) {
 	}
 	if _, err := m.Files("../app"); err == nil {
 		t.Error("bad name accepted")
+	}
+}
+
+// Directories a container writes to are its data, not the stack's config.
+func TestFilesSkipsReadWriteBindDirectories(t *testing.T) {
+	root := write(t, map[string]string{
+		"compose.yaml":    "services:\n  db:\n    image: busybox\n    volumes: [./data:/var/lib/db, ./conf:/etc/db:ro, ./single.conf:/etc/x.conf]\n",
+		"data/PG_VERSION": "17\n",
+		"data/base/1":     "rows\n",
+		"conf/db.conf":    "a=1\n",
+		"single.conf":     "b=2\n",
+	})
+	got, err := (&Manager{StacksDir: root}).Files("app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"compose.yaml", "conf/db.conf", "single.conf"} {
+		if _, ok := got[want]; !ok {
+			t.Errorf("%s missing", want)
+		}
+	}
+	if len(got) != 3 {
+		t.Errorf("got %v", got)
 	}
 }

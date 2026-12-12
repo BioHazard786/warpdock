@@ -1,5 +1,6 @@
 import {
   IconDownload,
+  IconGitPullRequest,
   IconLock,
   IconMoodEmpty,
   IconMoodSad,
@@ -173,6 +174,14 @@ const StacksPage = () => {
                           {s.updates === 1
                             ? "1 update"
                             : `${s.updates} updates`}
+                        </Badge>
+                      ) : null}
+                      {s.proposals ? (
+                        <Badge>
+                          <IconGitPullRequest data-icon="inline-start" />
+                          {s.proposals === 1
+                            ? "1 to approve"
+                            : `${s.proposals} to approve`}
                         </Badge>
                       ) : null}
                       {s.managed ? null : (

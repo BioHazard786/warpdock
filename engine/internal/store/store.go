@@ -117,3 +117,17 @@ func (s *Store) TouchAgent(ctx context.Context, id string, now time.Time) (bool,
 	n, err := res.RowsAffected()
 	return n > 0, err
 }
+
+type Hook struct{ ID, AgentID, Stack, Mode, Secret string }
+
+func (s *Store) Hook(ctx context.Context, id string) (Hook, error) {
+	h := Hook{ID: id}
+	err := s.DB.QueryRowContext(ctx, `SELECT agent_id, stack, mode, secret FROM hooks WHERE id = ?`, id).
+		Scan(&h.AgentID, &h.Stack, &h.Mode, &h.Secret)
+	return h, err
+}
+
+func (s *Store) TouchHook(ctx context.Context, id string, now time.Time) error {
+	_, err := s.DB.ExecContext(ctx, `UPDATE hooks SET last_used_at = ? WHERE id = ?`, now.UnixMilli(), id)
+	return err
+}

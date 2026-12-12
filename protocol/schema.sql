@@ -32,3 +32,16 @@ CREATE TABLE events (
   text            TEXT NOT NULL,
   created_at      INTEGER NOT NULL  -- unix ms, when it happened on the host
 );
+
+-- Deploy hooks: a URL a CI or Git host calls to make a stack check for new commits or images.
+-- Written by the web app; the hub reads them and writes last_used_at.
+CREATE TABLE hooks (
+  id              TEXT PRIMARY KEY,  -- in the hook's URL
+  organization_id TEXT NOT NULL,
+  agent_id        TEXT NOT NULL REFERENCES agents (id) ON DELETE CASCADE,
+  stack           TEXT NOT NULL,
+  mode            TEXT NOT NULL,     -- propose or auto, for a stack without Git
+  secret          TEXT NOT NULL,     -- sealed (PROTOCOL.md §6): the HMAC key or token
+  created_at      INTEGER NOT NULL,
+  last_used_at    INTEGER            -- unix ms, written by the hub
+);

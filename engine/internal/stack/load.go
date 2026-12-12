@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/compose-spec/compose-go/v2/dotenv"
@@ -50,6 +51,7 @@ type files struct {
 }
 
 func (f *files) ReadFile(name string) ([]byte, error) {
+	name = filepath.ToSlash(filepath.Clean(name)) // "./app.env" is the proposed "app.env"
 	b, ok := f.proposed[name]
 	if ok && b == nil { // the proposal deletes it
 		return nil, fs.ErrNotExist
@@ -60,7 +62,7 @@ func (f *files) ReadFile(name string) ([]byte, error) {
 			return nil, err
 		}
 	}
-	f.read[filepath.Clean(name)] = b
+	f.read[name] = b
 	return b, nil
 }
 
@@ -72,14 +74,45 @@ func (f *files) exists(name string) bool {
 	return err == nil
 }
 
-// FileName reports whether name is a file a deploy may write: one directly in the stack directory.
+// FileName reports whether name is a plain name, with no directory: a deploy ID, or a file
+// directly in the stack directory.
 func FileName(name string) bool {
 	return name != "" && name != "." && filepath.IsLocal(name) && !strings.ContainsRune(name, '/')
 }
 
+const maxDepth = 5
+
+// FilePath reports whether name is a file a deploy may write: a clean relative path inside the
+// stack directory, at most maxDepth deep, outside .git and what rollbacks and undos set aside.
+func FilePath(name string) bool {
+	if !filepath.IsLocal(name) || strings.ContainsRune(name, '\\') {
+		return false
+	}
+	parts := strings.Split(name, "/")
+	if len(parts) > maxDepth {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." || p == ".git" || setAside(p) {
+			return false
+		}
+	}
+	return true
+}
+
+// setAside: a directory a rollback or undo renamed out of the way (see setAside in deploy.go).
+func setAside(name string) bool {
+	return strings.HasPrefix(name, ".") && (strings.Contains(name, ".failed-") || strings.Contains(name, ".replaced-"))
+}
+
 // loadWith loads the project as it would be with the proposed files written, without writing
 // them, and returns every file it read.
-func loadWith(ctx context.Context, stacksDir, name string, proposed map[string][]byte) (_ *types.Project, _ map[string][]byte, err error) {
+func loadWith(ctx context.Context, stacksDir, name string, proposed map[string][]byte) (*types.Project, map[string][]byte, error) {
+	return loadDir(ctx, filepath.Join(stacksDir, name), name, proposed)
+}
+
+// loadDir is loadWith for a stack's files in dir, wherever that is (adopt reads them in place).
+func loadDir(ctx context.Context, dir, name string, proposed map[string][]byte) (_ *types.Project, _ map[string][]byte, err error) {
 	defer func() { // one odd compose file must not take the agent, and every other stack, down with it
 		if r := recover(); r != nil {
 			err = fmt.Errorf("stack %s: reading the compose file failed: %v", name, r)
@@ -89,11 +122,10 @@ func loadWith(ctx context.Context, stacksDir, name string, proposed map[string][
 		return nil, nil, fmt.Errorf("%q is not a stack name", name)
 	}
 	for f := range proposed {
-		if !FileName(f) {
-			return nil, nil, fmt.Errorf("%q: files go directly in the stack directory", f)
+		if !FilePath(f) {
+			return nil, nil, fmt.Errorf("%q is not a file name inside the stack directory", f)
 		}
 	}
-	dir := filepath.Join(stacksDir, name)
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, nil, err
@@ -101,12 +133,7 @@ func loadWith(ctx context.Context, stacksDir, name string, proposed map[string][
 	defer root.Close()
 	src := &files{root: root, proposed: proposed, read: map[string][]byte{}}
 
-	for _, f := range overrideFiles {
-		if src.exists(f) {
-			return nil, nil, fmt.Errorf("stack %s: %s is not supported; merge it into the compose file", name, f)
-		}
-	}
-	file := ""
+	file, override := "", ""
 	for _, f := range composeFiles {
 		if src.exists(f) {
 			file = f
@@ -116,9 +143,14 @@ func loadWith(ctx context.Context, stacksDir, name string, proposed map[string][
 	if file == "" {
 		return nil, nil, fmt.Errorf("stack %s: %w", name, errNoCompose)
 	}
-	raw, err := src.ReadFile(file)
-	if err != nil {
-		return nil, nil, err
+	for _, f := range overrideFiles {
+		if !src.exists(f) {
+			continue
+		}
+		if override != "" {
+			return nil, nil, fmt.Errorf("stack %s: both %s and %s exist; keep one", name, override, f)
+		}
+		override = f
 	}
 	env := map[string]string{}
 	if b, err := src.ReadFile(".env"); err == nil {
@@ -129,17 +161,22 @@ func loadWith(ctx context.Context, stacksDir, name string, proposed map[string][
 		return nil, nil, err
 	}
 
-	var doc map[string]any
-	if err := yaml.Unmarshal(raw, &doc); err != nil {
-		return nil, nil, fmt.Errorf("%s: %w", file, err)
+	l := &loading{src: src, env: env, dir: dir, owner: map[string]string{}}
+	for _, f := range []string{file, override} {
+		if f == "" {
+			continue
+		}
+		if err := l.add(f, nil, false); err != nil {
+			return nil, nil, fmt.Errorf("stack %s: %w", name, err)
+		}
 	}
-	if err := confine(src, doc, env); err != nil {
-		return nil, nil, fmt.Errorf("stack %s: %w", name, err)
+	var paths []string
+	for _, c := range l.configs {
+		paths = append(paths, c.Filename)
 	}
-	path := filepath.Join(dir, file)
 	p, err := loader.LoadWithContext(ctx, types.ConfigDetails{
 		WorkingDir:  dir,
-		ConfigFiles: []types.ConfigFile{{Filename: path, Config: doc}},
+		ConfigFiles: l.configs,
 		Environment: env,
 	}, func(o *loader.Options) {
 		o.SetProjectName(name, true)
@@ -156,7 +193,7 @@ func loadWith(ctx context.Context, stacksDir, name string, proposed map[string][
 	for svc, s := range p.Services {
 		s.CustomLabels = map[string]string{
 			api.ProjectLabel: name, api.ServiceLabel: svc, api.VersionLabel: api.ComposeVersion,
-			api.WorkingDirLabel: dir, api.ConfigFilesLabel: path, api.OneoffLabel: "False",
+			api.WorkingDirLabel: dir, api.ConfigFilesLabel: strings.Join(paths, ","), api.OneoffLabel: "False",
 		}
 		p.Services[svc] = s
 	}
@@ -165,16 +202,116 @@ func loadWith(ctx context.Context, stacksDir, name string, proposed map[string][
 
 func noLookup(string) (string, bool) { return "", false }
 
-// confine refuses what would read files beyond the compose file, and inlines env_file
+// loading collects a stack's compose files, includes inlined, in the order the loader merges them.
+type loading struct {
+	src     *files
+	env     map[string]string
+	dir     string
+	configs []types.ConfigFile
+	owner   map[string]string // "services.web" → the file that declares it
+	added   map[string]bool
+}
+
+// resources are the top-level sections an include may not declare twice.
+var resources = []string{"services", "volumes", "networks", "configs", "secrets"}
+
+// add reads one compose file through root and appends it after the files it includes.
+//
+// Compose's own include reads files with os.ReadFile, past os.Root and the proposed contents, so
+// includes are inlined here instead. A resource declared in two files is an error, as it is for
+// include, so merging the files gives what include would.
+//
+// shortcut: only files directly in the stack directory may be included: the relative paths of a
+// file in a subdirectory would need rebasing. Support that when users ask.
+func (l *loading) add(name string, chain []string, included bool) error {
+	if slices.Contains(chain, name) {
+		return fmt.Errorf("include cycle: %s → %s", strings.Join(chain, " → "), name)
+	}
+	if l.added[name] {
+		return nil
+	}
+	raw, err := l.src.ReadFile(name)
+	if err != nil {
+		return err
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	if doc == nil {
+		doc = map[string]any{}
+	}
+	incs, err := includes(doc["include"])
+	if err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	delete(doc, "include")
+	if err := confine(l.src, doc, l.env); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	for _, inc := range incs {
+		if err := l.add(inc, append(chain, name), true); err != nil {
+			return err
+		}
+	}
+	for _, sec := range resources {
+		m, _ := doc[sec].(map[string]any)
+		for k := range m {
+			key := sec + "." + k
+			if prev, ok := l.owner[key]; ok && (included || strings.HasPrefix(prev, "+")) {
+				return fmt.Errorf("%s %s is declared in both %s and %s", strings.TrimSuffix(sec, "s"), k, strings.TrimPrefix(prev, "+"), name)
+			}
+			if included {
+				l.owner[key] = "+" + name // "+": from an include, so no other file may declare it
+			} else {
+				l.owner[key] = name
+			}
+		}
+	}
+	if l.added == nil {
+		l.added = map[string]bool{}
+	}
+	l.added[name] = true
+	l.configs = append(l.configs, types.ConfigFile{Filename: filepath.Join(l.dir, name), Config: doc})
+	return nil
+}
+
+// includes lists the files an include section names: plain names in the stack directory only.
+func includes(v any) ([]string, error) {
+	if v == nil {
+		return nil, nil
+	}
+	list, ok := v.([]any)
+	if !ok {
+		return nil, errors.New("include must be a list")
+	}
+	var out []string
+	for _, e := range list {
+		path, _ := e.(string)
+		if m, ok := e.(map[string]any); ok {
+			for k := range m {
+				if k != "path" {
+					return nil, fmt.Errorf("include %s is not supported; list the file only", k)
+				}
+			}
+			path, _ = m["path"].(string)
+		}
+		if !FileName(path) {
+			return nil, fmt.Errorf("include %v: only files directly in the stack directory can be included", e)
+		}
+		out = append(out, path)
+	}
+	return out, nil
+}
+
+// confine refuses what would read files beyond the compose files, and inlines env_file
 // (read through root) into environment, so the loader itself opens nothing else.
 //
-// shortcut: include, extends from another file and label_file are refused outright; support them
-// by reading those files through root too, when users ask.
+// shortcut: extends from another file and label_file are refused outright; support them by
+// reading those files through root too, when users ask.
 func confine(root *files, doc map[string]any, env map[string]string) error {
-	for _, k := range []string{"include", "models"} {
-		if _, ok := doc[k]; ok {
-			return fmt.Errorf("%s is not supported", k)
-		}
+	if _, ok := doc["models"]; ok {
+		return errors.New("models is not supported")
 	}
 	services, _ := doc["services"].(map[string]any)
 	for name, v := range services {

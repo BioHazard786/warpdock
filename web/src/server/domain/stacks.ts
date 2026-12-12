@@ -7,6 +7,7 @@ import { member, user } from "@/db/auth-schema";
 import type { Db } from "@/db/client";
 import { agents } from "@/db/schema";
 import type { JsonObject } from "@/db/schema";
+import { isFilePath } from "@/lib/file-path";
 import type { Hub } from "@/server/hub-client";
 
 import { requirePermission } from "./actor";
@@ -31,6 +32,8 @@ export interface StackInfo {
   containers: ContainerInfo[];
   managed: boolean;
   name: string;
+  /** Proposals waiting for a human. */
+  proposals?: number;
   /** Newer images waiting. */
   updates?: number;
   workingDir?: string;
@@ -77,8 +80,54 @@ export interface HistoryEntry {
   id: string;
   outcome: DeployOutcome;
   reason?: string;
+  /** A Git deploy: the commit and its first line. */
+  commit?: string;
+  message?: string;
+  /** The proposal it deployed. */
+  proposal?: string;
   started: string;
   trigger: string;
+}
+
+/** engine/internal/stack/git.go */
+export interface GitState {
+  branch: string;
+  checked: string;
+  deployed?: string;
+  error?: string;
+  /** SHA-256 fingerprint of the SSH server's key, trusted on first use. */
+  hostKey?: string;
+  interval?: string;
+  mode: "propose" | "auto";
+  path?: string;
+  /** Add it to the repository as a read-only deploy key. */
+  publicKey: string;
+  seen?: string;
+  /** The files Git owns: those of the commit deployed last. */
+  tracked: string[];
+  url: string;
+}
+
+/** A set of files waiting on the host for someone to deploy or reject it. */
+export interface Proposal {
+  author?: string;
+  commit?: string;
+  created: string;
+  /** Files it deletes. */
+  deletes?: string[];
+  /** Files it writes. */
+  files: string[];
+  id: string;
+  message?: string;
+  /** Set once a deploy of it rolled back; it stays until replaced or rejected. */
+  outcome?: DeployOutcome;
+  reason?: string;
+  source: "git" | "hook";
+}
+export interface ProposalDetail extends Omit<Proposal, "files"> {
+  /** Files that are not UTF-8 text, by name only. */
+  binary?: string[];
+  files: Record<string, string>;
 }
 
 /** What the host remembers of the stack's last deploy; empty after its agent restarts. */
@@ -104,7 +153,12 @@ export const target = z.object({
 });
 const files = z
   .record(
-    z.string().regex(/^[^/\\]+$/u, "File names cannot contain slashes"),
+    z
+      .string()
+      .refine(
+        isFilePath,
+        "Use a relative path inside the stack, at most 5 folders deep"
+      ),
     z.string()
   )
   .optional();
@@ -118,10 +172,42 @@ const restore = z
   })
   .optional();
 
-export const planInput = target.extend({ files, restore });
-export const deployInput = planInput.extend({
-  planHash: z.string().min(1),
-  skipSnapshot: z.boolean().optional(),
+// A proposal waiting on the host (engine/internal/stack/proposal.go), deployed as it is.
+const proposal = deployId.optional();
+const alone = (v: { files?: object; proposal?: string; restore?: object }) =>
+  !(v.proposal && (v.files || v.restore));
+const ALONE = "A proposal is deployed as it is, without other files or an undo";
+const planFields = target.extend({ files, proposal, restore });
+export const planInput = planFields.refine(alone, ALONE);
+export const deployInput = planFields
+  .extend({
+    planHash: z.string().min(1),
+    skipSnapshot: z.boolean().optional(),
+  })
+  .refine(alone, ALONE);
+export const proposalInput = target.extend({ id: deployId });
+
+// The agent checks these again (engine/internal/stack/git.go); here they fail with a clear message.
+export const gitLinkInput = target.extend({
+  branch: z
+    .string()
+    .regex(/^[A-Za-z0-9._/][A-Za-z0-9._/-]*$/u, "Not a branch name"),
+  interval: z
+    .string()
+    .regex(/^\d+[mh]$/u, "Use minutes or hours, e.g. 5m")
+    .optional(),
+  mode: z.enum(["propose", "auto"]),
+  path: z
+    .string()
+    .refine(isFilePath, "A folder inside the repository, like stacks/web")
+    .optional(),
+  url: z
+    .string()
+    .min(1)
+    .refine(
+      (u) => !/^https:\/\/[^/]*@/u.test(u),
+      "Put no credentials in the URL: use SSH with the host's deploy key"
+    ),
 });
 export const actionInput = target.extend({
   op: z.enum(["start", "stop", "restart", "down"]),
@@ -238,10 +324,11 @@ export const deployStack = async (
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, ...params } = deployInput.parse(input);
   const host = await ownedAgent(db, actor, agentId);
+  const action = params.proposal ? "stack.approve" : "stack.deploy";
   return audited(
     db,
     actor,
-    params.restore ? "stack.restore" : "stack.deploy",
+    params.restore ? "stack.restore" : action,
     `${host.name}/${params.stack}`,
     () =>
       hub.call(agentId, "deploy", {
@@ -254,7 +341,122 @@ export const deployStack = async (
       ...(res.reason ? { reason: res.reason } : {}),
       ...(params.skipSnapshot ? { skipSnapshot: true } : {}),
       ...(params.restore ? { restore: params.restore } : {}),
+      ...(params.proposal ? { proposal: params.proposal } : {}),
     })
+  );
+};
+
+/** A stack's Git link, with the public half of the host's deploy key; null when it has none. */
+export const gitState = async (
+  db: Db,
+  hub: Hub,
+  actor: Actor,
+  input: unknown
+) => {
+  requirePermission(actor, { stack: ["deploy"] });
+  const { agentId, stack } = target.parse(input);
+  await ownedAgent(db, actor, agentId);
+  return (await hub.call(agentId, "git", { stack })) as GitState | null;
+};
+
+export const linkGit = async (
+  db: Db,
+  hub: Hub,
+  actor: Actor,
+  input: unknown
+) => {
+  requirePermission(actor, { stack: ["deploy"] });
+  const { agentId, ...params } = gitLinkInput.parse(input);
+  const host = await ownedAgent(db, actor, agentId);
+  return audited(
+    db,
+    actor,
+    "stack.git-link",
+    `${host.name}/${params.stack}`,
+    () => hub.call(agentId, "git.link", params) as Promise<GitState>,
+    () => ({ branch: params.branch, mode: params.mode, url: params.url })
+  );
+};
+
+/** Fetches now; a new commit becomes a proposal, deployed at once in auto mode. */
+export const checkGit = async (
+  db: Db,
+  hub: Hub,
+  actor: Actor,
+  input: unknown
+) => {
+  requirePermission(actor, { stack: ["deploy"] });
+  const { agentId, stack } = target.parse(input);
+  const host = await ownedAgent(db, actor, agentId);
+  return audited(
+    db,
+    actor,
+    "stack.git-check",
+    `${host.name}/${stack}`,
+    () => hub.call(agentId, "git.check", { stack }) as Promise<GitState>
+  );
+};
+
+/** The stack keeps its files and becomes a plain one; the host forgets the deploy key. */
+export const unlinkGit = async (
+  db: Db,
+  hub: Hub,
+  actor: Actor,
+  input: unknown
+) => {
+  requirePermission(actor, { stack: ["deploy"] });
+  const { agentId, stack } = target.parse(input);
+  const host = await ownedAgent(db, actor, agentId);
+  await audited(db, actor, "stack.git-unlink", `${host.name}/${stack}`, () =>
+    hub.call(agentId, "git.unlink", { stack })
+  );
+};
+
+/** What waits on the host for a human: commit, message and author, never file contents. */
+export const listProposals = async (
+  db: Db,
+  hub: Hub,
+  actor: Actor,
+  input: unknown
+): Promise<Proposal[]> => {
+  requirePermission(actor, { stack: ["read"] });
+  const { agentId, stack } = target.parse(input);
+  await ownedAgent(db, actor, agentId);
+  const res = (await hub.call(agentId, "proposals", { stack })) as {
+    proposals: Proposal[];
+  };
+  return res.proposals;
+};
+
+/** A proposal's files: like the stack's own, they can hold secrets. */
+export const proposalDetail = async (
+  db: Db,
+  hub: Hub,
+  actor: Actor,
+  input: unknown
+) => {
+  requirePermission(actor, { stack: ["deploy"] });
+  const { agentId, ...params } = proposalInput.parse(input);
+  await ownedAgent(db, actor, agentId);
+  return (await hub.call(agentId, "proposal", params)) as ProposalDetail;
+};
+
+export const rejectProposal = async (
+  db: Db,
+  hub: Hub,
+  actor: Actor,
+  input: unknown
+) => {
+  requirePermission(actor, { stack: ["deploy"] });
+  const { agentId, ...params } = proposalInput.parse(input);
+  const host = await ownedAgent(db, actor, agentId);
+  await audited(
+    db,
+    actor,
+    "stack.reject",
+    `${host.name}/${params.stack}`,
+    () => hub.call(agentId, "proposals.reject", params),
+    () => ({ proposal: params.id })
   );
 };
 

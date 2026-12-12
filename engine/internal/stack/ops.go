@@ -12,6 +12,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/compose/v5/pkg/api"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
@@ -20,18 +21,27 @@ import (
 )
 
 const (
-	maxFile  = 1 << 20
-	maxFiles = 4 << 20
+	maxFile    = 1 << 20
+	maxFiles   = 4 << 20
+	maxEntries = 500
 )
 
-// Files returns the text files directly in a stack's directory, up to 1 MiB each and 4 MiB in all;
-// smallest first, so it is logs that get left out rather than config.
+type found struct {
+	name string
+	size int64
+}
+
+// Files returns the stack's text files, subdirectories included, up to 1 MiB each, 4 MiB and 500
+// files in all; smallest first, so it is logs that get left out rather than config. Names are
+// slash paths. Left out: symlinks, .git, what rollbacks set aside, and directories a container
+// bind-mounts read-write, which hold its data rather than the stack's config.
 func (m *Manager) Files(stack string) (map[string]string, error) {
 	if !policy.StackName.MatchString(stack) {
 		return nil, fmt.Errorf("%q is not a stack name", stack)
 	}
 	out := map[string]string{}
-	root, err := os.OpenRoot(filepath.Join(m.StacksDir, stack))
+	dir := filepath.Join(m.StacksDir, stack)
+	root, err := os.OpenRoot(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return out, nil
 	}
@@ -39,28 +49,80 @@ func (m *Manager) Files(stack string) (map[string]string, error) {
 		return nil, err
 	}
 	defer root.Close()
-	entries, err := fs.ReadDir(root.FS(), ".")
+	data := dataDirs(dir, m.StacksDir, stack)
+	var regular []found
+	err = fs.WalkDir(root.FS(), ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || name == "." {
+			return nil // an unreadable directory is left out, not the whole listing
+		}
+		if !FilePath(name) || (d.IsDir() && data[name]) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if fi, err := d.Info(); err == nil && d.Type().IsRegular() && fi.Size() <= maxFile {
+			regular = append(regular, found{name, fi.Size()})
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	var regular []fs.FileInfo
-	for _, e := range entries {
-		if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() && fi.Size() <= maxFile { // not directories or symlinks
-			regular = append(regular, fi)
-		}
-	}
-	slices.SortFunc(regular, func(a, b fs.FileInfo) int { return cmp.Compare(a.Size(), b.Size()) })
+	slices.SortFunc(regular, func(a, b found) int { return cmp.Or(cmp.Compare(a.size, b.size), cmp.Compare(a.name, b.name)) })
 	total := 0
-	for _, fi := range regular {
-		b, err := root.ReadFile(fi.Name())
+	for _, f := range regular[:min(len(regular), maxEntries)] {
+		b, err := root.ReadFile(f.name)
 		if total += len(b); total > maxFiles {
 			break
 		}
 		if err == nil && utf8.Valid(b) {
-			out[fi.Name()] = string(b)
+			out[f.name] = string(b)
 		}
 	}
 	return out, nil
+}
+
+// dataDirs lists the stack's directories its containers bind-mount read-write, as slash paths
+// relative to the stack. Best effort: a stack that does not load has none.
+func dataDirs(dir, stacksDir, stack string) map[string]bool {
+	p, err := Load(context.Background(), stacksDir, stack)
+	if err != nil {
+		return map[string]bool{}
+	}
+	return bindDirs(p, dir)
+}
+
+func bindDirs(p *types.Project, dir string) map[string]bool {
+	out := map[string]bool{}
+	if p == nil {
+		return out
+	}
+	for _, s := range p.Services {
+		for _, v := range s.Volumes {
+			if v.Type != "bind" || v.ReadOnly {
+				continue
+			}
+			rel, err := filepath.Rel(dir, v.Source)
+			if err != nil || !filepath.IsLocal(rel) {
+				continue
+			}
+			if fi, err := os.Lstat(v.Source); err == nil && fi.IsDir() {
+				out[filepath.ToSlash(rel)] = true
+			}
+		}
+	}
+	return out
+}
+
+// inData reports the data directory name lies in, if any.
+func inData(name string, data map[string]bool) (string, bool) {
+	for d := range data {
+		if strings.HasPrefix(name, d+"/") {
+			return d, true
+		}
+	}
+	return "", false
 }
 
 type Inventory struct {
@@ -73,7 +135,8 @@ type StackInfo struct {
 	Managed    bool            `json:"managed"` // has a directory under the stacks root; the rest are read-only
 	WorkingDir string          `json:"workingDir,omitempty"`
 	Containers []ContainerInfo `json:"containers"`
-	Updates    int             `json:"updates,omitempty"` // newer images waiting, held ones aside
+	Updates    int             `json:"updates,omitempty"`   // newer images waiting, held ones aside
+	Proposals  int             `json:"proposals,omitempty"` // proposals waiting for a human
 }
 
 type ContainerInfo struct {
@@ -119,11 +182,14 @@ func (m *Manager) Inventory(ctx context.Context) (*Inventory, error) {
 			return i
 		}
 		managed := m.managed(name)
-		updates := 0
+		info := StackInfo{Name: name, Managed: managed, WorkingDir: dir, Containers: []ContainerInfo{}}
 		if managed {
-			updates = m.waiting(name)
+			info.Updates = m.waiting(name)
+			if ps, err := m.Proposals(name); err == nil {
+				info.Proposals = len(ps)
+			}
 		}
-		inv.Stacks = append(inv.Stacks, StackInfo{Name: name, Managed: managed, WorkingDir: dir, Containers: []ContainerInfo{}, Updates: updates})
+		inv.Stacks = append(inv.Stacks, info)
 		index[name] = len(inv.Stacks) - 1
 		return index[name]
 	}

@@ -158,4 +158,33 @@ func TestUpdates(t *testing.T) {
 	if h[0].Trigger != "update" || h[0].By != "auto-update" || h[0].Outcome != "rolled-back" {
 		t.Errorf("history: %+v", h[0])
 	}
+
+	// A deploy hook means what CI just pushed: held or not, it is pulled and proposed.
+	if err := m.Hook(ctx, "wd-app", "propose"); err != nil {
+		t.Fatal(err)
+	}
+	ps, _ := m.Proposals("wd-app")
+	if len(ps) != 1 || ps[0].Source != "hook" || ps[0].Pulled["app"] == "" || len(ps[0].Files) != 0 {
+		t.Fatalf("hook proposals: %+v", ps)
+	}
+	if id() != good {
+		t.Error("a proposing hook restarted the service")
+	}
+	// In auto mode it deploys too, in the background; this proposal replaces the first.
+	publish(t, "busybox:1.36", ref)
+	if err := m.Hook(ctx, "wd-app", "auto"); err != nil {
+		t.Fatal(err)
+	}
+	for range 300 {
+		if h, _ = m.History("wd-app"); h[0].Trigger == "hook" && h[0].Outcome != "" {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if h[0].Trigger != "hook" || h[0].Outcome != "deployed" || id() == good {
+		t.Fatalf("auto hook: %+v", h[0])
+	}
+	if ps, _ := m.Proposals("wd-app"); len(ps) != 0 {
+		t.Errorf("proposals left after the hook deployed: %+v", ps)
+	}
 }

@@ -6,13 +6,17 @@ package hub
 import (
 	"cmp"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -28,6 +32,7 @@ import (
 
 	"github.com/BioHazard786/warpdock/engine/internal/notify"
 	"github.com/BioHazard786/warpdock/engine/internal/proto"
+	"github.com/BioHazard786/warpdock/engine/internal/secrets"
 	"github.com/BioHazard786/warpdock/engine/internal/store"
 )
 
@@ -59,6 +64,7 @@ type Hub struct {
 	tickets map[string]ticket
 	streams map[string]*waiting
 	offline map[string]bool // agents reported offline, to report them back
+	hooks   map[string]bool // hook calls in flight; true when another is queued behind it
 }
 
 type conn struct {
@@ -93,7 +99,7 @@ func New(s *store.Store, internalKey, publicURL string, log *slog.Logger) *Hub {
 	return &Hub{
 		TouchEvery: proto.PingEvery, StreamWait: 10 * time.Second, TicketTTL: 30 * time.Second, OfflineAfter: 2 * time.Minute,
 		store: s, key: internalKey, origin: origin, public: strings.TrimRight(publicURL, "/"), log: log,
-		conns: map[string]*conn{}, tickets: map[string]ticket{}, streams: map[string]*waiting{}, offline: map[string]bool{},
+		conns: map[string]*conn{}, tickets: map[string]ticket{}, streams: map[string]*waiting{}, offline: map[string]bool{}, hooks: map[string]bool{},
 	}
 }
 
@@ -106,6 +112,7 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("POST /internal/agents/{id}/call", h.internal(h.call))
 	mux.HandleFunc("POST /internal/streams", h.internal(h.newTicket))
 	mux.HandleFunc("POST /internal/channels/{id}/test", h.internal(h.testChannel))
+	mux.HandleFunc("POST /hooks/{id}", h.hook)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
 	return mux
 }
@@ -424,10 +431,10 @@ func (h *Hub) timeout(method string) time.Duration {
 	switch {
 	case h.CallTimeout > 0:
 		return h.CallTimeout
-	case method == "deploy" || method == "updates.pull":
+	case method == "deploy" || method == "updates.pull" || method == "hook":
 		return 30 * time.Minute
-	case method == "updates.check":
-		return 5 * time.Minute // one registry lookup per image
+	case method == "updates.check" || method == "git.check":
+		return 5 * time.Minute // one registry lookup per image; a Git fetch
 	case method == "plan":
 		return 10 * time.Minute // may resolve images in registries
 	case method == "action" || method == "container":
@@ -469,6 +476,88 @@ func (h *Hub) call(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusOK, map[string]json.RawMessage{"result": reply.Result})
 	}
+}
+
+// hook is the public deploy-hook URL a CI or Git host calls. It only asks the agent to check the
+// stack's configured sources; nothing in the request reaches the agent.
+func (h *Hub) hook(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		fail(w, http.StatusRequestEntityTooLarge, "the body is too large")
+		return
+	}
+	id := r.PathValue("id")
+	hk, err := h.store.Hook(r.Context(), id)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	secret := ""
+	if err == nil {
+		secret, _ = secrets.New(h.key).Open(hk.Secret)
+	}
+	if secret == "" || !hookSigned(r.Header, body, secret) {
+		fail(w, http.StatusUnauthorized, "unknown hook or bad signature")
+		return
+	}
+	if h.conn(hk.AgentID) == nil {
+		fail(w, http.StatusServiceUnavailable, errOffline.Error())
+		return
+	}
+	h.mu.Lock()
+	_, running := h.hooks[id]
+	h.hooks[id] = running // a call in flight takes one more turn after it; more coalesce into that
+	h.mu.Unlock()
+	if !running {
+		go h.runHook(hk)
+	}
+	writeJSON(w, http.StatusAccepted, struct{}{})
+}
+
+func (h *Hub) runHook(hk store.Hook) {
+	params, _ := json.Marshal(struct {
+		Stack string `json:"stack"`
+		Mode  string `json:"mode"`
+	}{hk.Stack, hk.Mode})
+	for {
+		f := proto.Frame{Type: "call", ID: h.nextID(), Method: "hook", Params: params}
+		reply, err := proto.Frame{}, errOffline
+		if c := h.conn(hk.AgentID); c != nil { // looked up each time: the agent may have reconnected
+			reply, err = c.request(context.Background(), f, h.timeout("hook"))
+		}
+		if err != nil || reply.Error != "" {
+			h.log.Warn("hook", "id", hk.ID, "stack", hk.Stack, "err", cmp.Or(reply.Error, fmt.Sprint(err)))
+		}
+		if err := h.store.TouchHook(context.Background(), hk.ID, time.Now()); err != nil {
+			h.log.Warn("hook", "id", hk.ID, "err", err)
+		}
+		h.mu.Lock()
+		again := h.hooks[hk.ID]
+		if again {
+			h.hooks[hk.ID] = false
+		} else {
+			delete(h.hooks, hk.ID)
+		}
+		h.mu.Unlock()
+		if !again {
+			return
+		}
+	}
+}
+
+// hookSigned accepts GitHub/Gitea/Forgejo's HMAC of the body, GitLab's token, or a bearer token.
+func hookSigned(hd http.Header, body []byte, secret string) bool {
+	if sig, ok := strings.CutPrefix(hd.Get("X-Hub-Signature-256"), "sha256="); ok {
+		want := hmac.New(sha256.New, []byte(secret))
+		want.Write(body)
+		got, err := hex.DecodeString(sig)
+		return err == nil && hmac.Equal(got, want.Sum(nil))
+	}
+	token := hd.Get("X-Gitlab-Token")
+	if t, ok := strings.CutPrefix(hd.Get("Authorization"), "Bearer "); ok {
+		token = t
+	}
+	return token != "" && subtle.ConstantTimeCompare([]byte(token), []byte(secret)) == 1
 }
 
 func random() string {

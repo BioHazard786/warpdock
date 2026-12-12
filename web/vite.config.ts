@@ -6,6 +6,8 @@ import viteReact, { reactCompilerPreset } from "@vitejs/plugin-react";
 import { nitro } from "nitro/vite";
 import { defineConfig } from "vite";
 
+const hub = `http://127.0.0.1:${process.env.WARPDOCK_HUB_PORT || 8080}`;
+
 const config = defineConfig({
   server: {
     port: Number(process.env.WARPDOCK_PORT) || 3000,
@@ -15,7 +17,7 @@ const config = defineConfig({
       ["^/agent/", "/stream"].map((p) => [
         p,
         {
-          target: `http://127.0.0.1:${process.env.WARPDOCK_HUB_PORT || 8080}`,
+          target: hub,
           ws: true,
         },
       ])
@@ -24,7 +26,12 @@ const config = defineConfig({
   resolve: { tsconfigPaths: true },
   plugins: [
     devtools(),
-    nitro({ preset: "bun", rollupConfig: { external: [/^@sentry\//] } }),
+    nitro({
+      // Deploy hooks are plain POSTs, which Nitro answers before Vite's proxy would. Dev only.
+      devProxy: { "/hooks/**": { target: hub } },
+      preset: "bun",
+      rollupConfig: { external: [/^@sentry\//u] },
+    }),
     tailwindcss(),
     tanstackStart(),
     viteReact(),

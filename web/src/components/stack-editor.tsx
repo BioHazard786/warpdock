@@ -32,7 +32,12 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { deployStatusQuery, stackFilesQuery } from "@/lib/queries";
+import { isFilePath } from "@/lib/file-path";
+import {
+  deployStatusQuery,
+  gitStateQuery,
+  stackFilesQuery,
+} from "@/lib/queries";
 import { useStackMutation } from "@/lib/use-stack-mutation";
 import type { DeployResult, DeployStatus, Plan } from "@/server/domain/stacks";
 import { deployStackFn, planStackFn } from "@/server/functions/stacks";
@@ -44,8 +49,6 @@ const COMPOSE_FILES = [
   "docker-compose.yaml",
   "docker-compose.yml",
 ];
-// The pattern attribute uses the v flag, where / needs escaping inside a class.
-const FILE_NAME = String.raw`[^\/\\]+`;
 const MIN_ROWS = 16;
 
 const DeployAlert = ({ status }: { status: DeployStatus }) => {
@@ -95,7 +98,18 @@ const FileRail = ({
 }) => {
   const submit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    onAdd(String(new FormData(e.currentTarget).get("file")));
+    const input = e.currentTarget.elements.namedItem(
+      "file"
+    ) as HTMLInputElement;
+    const name = input.value.trim();
+    if (!isFilePath(name)) {
+      input.setCustomValidity(
+        "Use a relative path inside the stack, like conf/app.env"
+      );
+      input.reportValidity();
+      return;
+    }
+    onAdd(name);
     e.currentTarget.reset();
   };
   return (
@@ -116,7 +130,14 @@ const FileRail = ({
             value={n}
           >
             <IconFileCode />
-            <span className="truncate">{n}</span>
+            <span className="truncate">
+              {n.includes("/") ? (
+                <span className="text-muted-foreground">
+                  {n.slice(0, n.lastIndexOf("/") + 1)}
+                </span>
+              ) : null}
+              {n.slice(n.lastIndexOf("/") + 1)}
+            </span>
             {n in edited ? (
               <span className="ml-auto flex items-center">
                 <StatusDot status="degraded" />
@@ -132,8 +153,8 @@ const FileRail = ({
             aria-label="New file name"
             className="font-mono"
             name="file"
-            pattern={FILE_NAME}
-            placeholder=".env"
+            onInput={(e) => e.currentTarget.setCustomValidity("")}
+            placeholder=".env or conf/app.env"
             required
           />
           <InputGroupAddon align="inline-end">
@@ -242,6 +263,19 @@ const deployToast = (res: DeployResult, skipSnapshot: boolean) =>
       };
 
 /** Edit files, then plan; deploy sends the plan's hash so the host refuses if anything changed since. */
+/** The files Git owns in a Git stack: read-only here, a push changes them. */
+const useTracked = (agentId: string, stack: string) => {
+  const { data } = useQuery(gitStateQuery(agentId, stack));
+  return new Set(data?.tracked);
+};
+
+const GitNote = ({ name, tracked }: { name: string; tracked: Set<string> }) =>
+  tracked.has(name) ? (
+    <p className="text-muted-foreground text-sm">
+      {name} comes from Git: push to change it.
+    </p>
+  ) : null;
+
 export const StackEditor = ({
   agentId,
   stack,
@@ -255,6 +289,7 @@ export const StackEditor = ({
     isPending,
   } = useQuery(stackFilesQuery(agentId, stack));
   const { data: status } = useQuery(deployStatusQuery(agentId, stack));
+  const tracked = useTracked(agentId, stack);
   const queryClient = useQueryClient();
   // Only the files edited here: the rest may change on the host meanwhile and must not be reverted.
   const [draft, setDraft] = useState<Record<string, string>>({});
@@ -351,8 +386,9 @@ export const StackEditor = ({
           onPick={setPicked}
         />
         <div className="flex min-w-0 flex-col gap-4">
+          <GitNote name={current} tracked={tracked} />
           <CodeEditor
-            disabled={busy}
+            disabled={busy || tracked.has(current)}
             isEdited={current in draft}
             name={current}
             onChange={(value) => edit(current, value)}

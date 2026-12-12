@@ -32,6 +32,13 @@ server {
     proxy_send_timeout 1h;
   }
 
+  # Deploy hooks: plain POSTs from CI and Git hosts, at most 1 MiB.
+  location ^~ /hooks/ {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $host;
+    client_max_body_size 1m;
+  }
+
   location / {
     proxy_pass http://127.0.0.1:3000;
     # A deploy request waits for the health gate, and the hub allows it 30 minutes.

@@ -60,6 +60,9 @@ type Manager struct {
 	busy map[string]bool
 	live map[string]string // stack → the deploy running now
 	umu  sync.Mutex        // update state files
+	gmu  sync.Mutex        // Git state files
+
+	allowFileURLs bool // tests: Git repositories on disk
 }
 
 type Plan struct {
@@ -87,6 +90,8 @@ type DeployOptions struct {
 	Restore      *Restore // undo a deploy instead of deploying proposed files
 	// Update is an auto-update: service → the digest pulled for it, held if the deploy rolls back.
 	Update map[string]string
+	// Proposal deploys a proposal waiting on the host, as it is: no files of its own, no restore.
+	Proposal string
 }
 
 // Restore takes a stack back to how it was before one of its deploys: its files, the images it
@@ -118,9 +123,13 @@ type journal struct {
 	Gate    []string          `json:"gate"`
 	Kept    []string          `json:"kept"` // the stack's other files, copied for the history only
 
-	Trigger string            `json:"trigger"`          // deploy, restore or update
+	Trigger string            `json:"trigger"`          // deploy, restore, update, git or hook
 	Undid   string            `json:"undid,omitempty"`  // a restore: the deploy it undid
 	Pulled  map[string]string `json:"pulled,omitempty"` // an update: service → digest
+
+	Proposal string `json:"proposal,omitempty"` // the proposal it deployed
+	Commit   string `json:"commit,omitempty"`   // a Git deploy: the commit and its first line
+	Message  string `json:"message,omitempty"`
 
 	prog    *progress // the deploy's log; nil once the agent restarted
 	By      string    `json:"by,omitempty"`
@@ -171,6 +180,17 @@ func (m *Manager) open(ctx context.Context, stack string, proposed map[string][]
 	if err == nil && proposed != nil {
 		st.next, _, err = loadWith(ctx, m.StacksDir, stack, proposed)
 	}
+	if err == nil && proposed != nil {
+		dir := filepath.Join(m.StacksDir, stack)
+		data := bindDirs(st.cur, dir)
+		maps.Copy(data, bindDirs(st.next, dir))
+		for name := range proposed {
+			if d, ok := inData(name, data); ok {
+				err = fmt.Errorf("%s is inside %s, which a container writes to: that's its data, not the stack's files", name, d)
+				break
+			}
+		}
+	}
 	if err == nil {
 		st.containers, err = listStack(ctx, c, stack)
 	}
@@ -185,8 +205,15 @@ func (m *Manager) open(ctx context.Context, stack string, proposed map[string][]
 }
 
 // Plan shows what deploying the proposed files would do, without changing anything.
-// With no files it plans the files on disk, which reports drift.
+// With no files it plans the files on disk, which reports drift. Files Git owns are refused.
 func (m *Manager) Plan(ctx context.Context, stack string, proposed map[string][]byte) (*Plan, error) {
+	if err := m.gitOwned(stack, proposed); err != nil {
+		return nil, err
+	}
+	return m.planFiles(ctx, stack, proposed)
+}
+
+func (m *Manager) planFiles(ctx context.Context, stack string, proposed map[string][]byte) (*Plan, error) {
 	st, err := m.open(ctx, stack, proposed)
 	if err != nil {
 		return nil, err
@@ -236,19 +263,16 @@ func (m *Manager) restoring(stack string, r *Restore) (*restore, error) {
 		return nil, fmt.Errorf("the data from before deploy %s is no longer kept; restore without data", r.ID)
 	}
 	rs := &restore{Restore: *r, mf: mf, dir: dir, files: map[string][]byte{}}
-	entries, err := os.ReadDir(filepath.Join(dir, "files"))
+	err = fs.WalkDir(os.DirFS(filepath.Join(dir, "files")), ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+		b, err := os.ReadFile(filepath.Join(dir, "files", filepath.FromSlash(name)))
+		rs.files[name] = b
+		return err
+	})
 	if err != nil {
 		return nil, err
-	}
-	for _, e := range entries {
-		if !e.Type().IsRegular() {
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join(dir, "files", e.Name()))
-		if err != nil {
-			return nil, err
-		}
-		rs.files[e.Name()] = b
 	}
 	for name, existed := range mf.Files {
 		if !existed {
@@ -407,6 +431,21 @@ func (m *Manager) Deploy(ctx context.Context, stack string, proposed map[string]
 	if opts.Update != nil {
 		trigger = "update"
 	}
+	var prop *Proposal
+	if opts.Proposal != "" {
+		if proposed != nil || rs != nil {
+			return nil, errors.New("a proposal is deployed as it is, without other files or an undo")
+		}
+		if proposed, prop, err = m.proposed(stack, opts.Proposal); err != nil {
+			return nil, err
+		}
+		trigger, opts.Update = prop.Source, prop.Pulled
+	}
+	if trigger == "deploy" && proposed != nil {
+		if err := m.gitOwned(stack, proposed); err != nil {
+			return nil, err
+		}
+	}
 	if rs != nil {
 		if proposed != nil {
 			return nil, errors.New("a restore takes its files from the history, not from the request")
@@ -438,6 +477,9 @@ func (m *Manager) Deploy(ctx context.Context, stack string, proposed map[string]
 		Files: map[string]bool{}, Images: map[string]string{}, Digests: map[string]string{}, Gate: p.Recreate, Trigger: trigger, By: opts.By, Changes: p.Changes, Pulled: opts.Update}
 	if rs != nil {
 		j.Undid = rs.ID
+	}
+	if prop != nil {
+		j.Proposal, j.Commit, j.Message = prop.ID, prop.Commit, prop.Message
 	}
 	dir := m.snapshotDir(j)
 	if err := os.MkdirAll(filepath.Join(dir, "files"), 0o700); err != nil {
@@ -477,7 +519,7 @@ func (m *Manager) Deploy(ctx context.Context, stack string, proposed map[string]
 			return nil, err
 		}
 		j.Files[name] = true
-		if err := writeSync(filepath.Join(dir, "files", name), b); err != nil {
+		if err := snapFile(dir, name, b); err != nil {
 			return nil, err
 		}
 	}
@@ -489,7 +531,7 @@ func (m *Manager) Deploy(ctx context.Context, stack string, proposed map[string]
 		if _, ok := proposed[name]; ok {
 			continue
 		}
-		if err := writeSync(filepath.Join(dir, "files", name), []byte(b)); err != nil {
+		if err := snapFile(dir, name, []byte(b)); err != nil {
 			return nil, err
 		}
 		j.Kept = append(j.Kept, name)
@@ -595,6 +637,15 @@ func (m *Manager) abort(ctx context.Context, j *journal, err error) (*Result, er
 	return m.rollback(ctx, j, "writing the deploy journal: "+err.Error())
 }
 
+// snapFile keeps a copy of one of the stack's files in a deploy's snapshot.
+func snapFile(dir, name string, b []byte) error {
+	p := filepath.Join(dir, "files", filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return err
+	}
+	return writeSync(p, b)
+}
+
 // writeSync writes a file a rollback depends on, so it also survives a power cut.
 func writeSync(path string, b []byte) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
@@ -643,6 +694,11 @@ func writeFile(root *os.Root, name string, b []byte) error {
 			return err
 		}
 		return nil
+	}
+	if d := filepath.Dir(name); d != "." {
+		if err := root.MkdirAll(d, 0o755); err != nil {
+			return err
+		}
 	}
 	mode := os.FileMode(0o644)
 	if strings.HasSuffix(name, ".env") {

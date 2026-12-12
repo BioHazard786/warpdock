@@ -12,8 +12,15 @@ import { createAgent } from "./agents";
 import {
   deployStack,
   deployStatus,
+  checkGit,
+  gitState,
+  linkGit,
+  listProposals,
   listStacks,
   planStack,
+  proposalDetail,
+  rejectProposal,
+  unlinkGit,
   stackAction,
   stackFiles,
   pullUpdates,
@@ -49,6 +56,15 @@ const fakeHub = (offline: string[] = []) => {
       }
       if (method === "files") {
         return { files: { ".env": "X=1" } };
+      }
+      if (method.startsWith("git")) {
+        return method === "git.unlink" ? {} : { mode: "propose", seen: "c1" };
+      }
+      if (method === "proposals") {
+        return { proposals: [{ commit: "a1b2", id: "p1", source: "git" }] };
+      }
+      if (method === "proposal") {
+        return { files: { "compose.yaml": "services: {}" }, id: "p1" };
       }
       return {
         containers: [],
@@ -137,7 +153,11 @@ describe("stacks", () => {
       planStack(db, hub, owner, { agentId, stack: "../etc" })
     ).rejects.toThrow();
     await expect(
-      planStack(db, hub, owner, { agentId, files: { "a/b": "" }, stack: "web" })
+      planStack(db, hub, owner, {
+        agentId,
+        files: { "../a": "" },
+        stack: "web",
+      })
     ).rejects.toThrow();
     expect(calls).toEqual([]);
   });
@@ -321,5 +341,119 @@ describe("stacks", () => {
     expect(calls).toStrictEqual([
       { agentId, method: "deploy", params: { stack: "web", wait: true } },
     ]);
+  });
+
+  it("shows proposals to readers, their files only to deployers", async () => {
+    const { agentId, db, owner } = await setup();
+    const viewer = await makeActor(db, "viewer", owner.orgId);
+    const { calls, hub } = fakeHub();
+    const t = { agentId, stack: "web" };
+    await expect(listProposals(db, hub, viewer, t)).resolves.toStrictEqual([
+      { commit: "a1b2", id: "p1", source: "git" },
+    ]);
+    await expect(
+      proposalDetail(db, hub, viewer, { ...t, id: "p1" })
+    ).rejects.toThrow(ForbiddenError);
+    await expect(
+      proposalDetail(db, hub, owner, { ...t, id: "p1" })
+    ).resolves.toMatchObject({ files: { "compose.yaml": "services: {}" } });
+    await expect(
+      rejectProposal(db, hub, viewer, { ...t, id: "p1" })
+    ).rejects.toThrow(ForbiddenError);
+    expect(calls.map((c) => c.method)).toStrictEqual(["proposals", "proposal"]);
+  });
+
+  it("approves and rejects proposals with an audit trail", async () => {
+    const { agentId, db, owner } = await setup();
+    const { calls, hub } = fakeHub();
+    const t = { agentId, stack: "web" };
+    await deployStack(db, hub, owner, { ...t, planHash: "h1", proposal: "p1" });
+    await rejectProposal(db, hub, owner, { ...t, id: "p2" });
+    expect(calls.map((c) => [c.method, c.params])).toStrictEqual([
+      [
+        "deploy",
+        { by: owner.userId, planHash: "h1", proposal: "p1", stack: "web" },
+      ],
+      ["proposals.reject", { id: "p2", stack: "web" }],
+    ]);
+    const rows = await db.select().from(auditLog);
+    expect(
+      rows.filter((r) => r.target === "box/web").map((r) => [r.action, r.meta])
+    ).toStrictEqual([
+      [
+        "stack.approve",
+        {
+          deployId: "d1",
+          outcome: "rolled-back",
+          proposal: "p1",
+          reason: "health",
+        },
+      ],
+      ["stack.reject", { proposal: "p2" }],
+    ]);
+  });
+
+  it("never mixes a proposal with files or an undo", async () => {
+    const { agentId, db, owner } = await setup();
+    const { calls, hub } = fakeHub();
+    const t = { agentId, proposal: "p1", stack: "web" };
+    await expect(
+      planStack(db, hub, owner, { ...t, files: { "compose.yaml": "" } })
+    ).rejects.toThrow("without other files");
+    await expect(
+      planStack(db, hub, owner, { ...t, restore: { data: false, id: "d1" } })
+    ).rejects.toThrow("without other files");
+    await expect(
+      planStack(db, hub, owner, { ...t, proposal: "../x" })
+    ).rejects.toThrow("Invalid");
+    expect(calls).toStrictEqual([]);
+  });
+
+  it("links a stack to Git for deployers, with an audit trail", async () => {
+    const { agentId, db, owner } = await setup();
+    const viewer = await makeActor(db, "viewer", owner.orgId);
+    const { calls, hub } = fakeHub();
+    const t = { agentId, stack: "web" };
+    const src = {
+      branch: "main",
+      mode: "propose" as const,
+      url: "git@github.com:acme/stacks.git",
+    };
+    await expect(gitState(db, hub, viewer, t)).rejects.toThrow(ForbiddenError);
+    await expect(linkGit(db, hub, viewer, { ...t, ...src })).rejects.toThrow(
+      ForbiddenError
+    );
+    await linkGit(db, hub, owner, { ...t, ...src, path: "web" });
+    await checkGit(db, hub, owner, t);
+    await unlinkGit(db, hub, owner, t);
+    await expect(gitState(db, hub, owner, t)).resolves.toStrictEqual({
+      mode: "propose",
+      seen: "c1",
+    });
+    expect(calls.map((c) => [c.method, c.params])).toStrictEqual([
+      ["git.link", { ...src, path: "web", stack: "web" }],
+      ["git.check", { stack: "web" }],
+      ["git.unlink", { stack: "web" }],
+      ["git", { stack: "web" }],
+    ]);
+    const rows = await db.select().from(auditLog);
+    expect(
+      rows.filter((r) => r.target === "box/web").map((r) => r.action)
+    ).toStrictEqual(["stack.git-link", "stack.git-check", "stack.git-unlink"]);
+  });
+
+  it("refuses Git URLs with credentials before reaching the host", async () => {
+    const { agentId, db, owner } = await setup();
+    const { calls, hub } = fakeHub();
+    await expect(
+      linkGit(db, hub, owner, {
+        agentId,
+        branch: "main",
+        mode: "auto",
+        stack: "web",
+        url: "https://user:token@github.com/acme/stacks.git",
+      })
+    ).rejects.toThrow("credentials");
+    expect(calls).toStrictEqual([]);
   });
 });

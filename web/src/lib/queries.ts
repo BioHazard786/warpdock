@@ -3,10 +3,14 @@ import { queryOptions } from "@tanstack/react-query";
 import { listAuditFn } from "@/server/functions/admin";
 import { hostStatsFn, listAgentsFn } from "@/server/functions/agents";
 import { listChannelsFn, listEventsFn } from "@/server/functions/alerts";
+import { listHooksFn } from "@/server/functions/hooks";
 import { getSessionFn } from "@/server/functions/session";
 import {
   deployStatusFn,
+  gitStateFn,
+  listProposalsFn,
   listStacksFn,
+  proposalDetailFn,
   stackFilesFn,
   stackHistoryFn,
   stackUpdatesFn,
@@ -56,6 +60,34 @@ export const stackHistoryQuery = (agentId: string, stack: string) =>
   queryOptions({
     queryFn: () => stackHistoryFn({ data: { agentId, stack } }),
     queryKey: ["stack-history", agentId, stack],
+  });
+
+export const gitStateQuery = (agentId: string, stack: string) =>
+  queryOptions({
+    queryFn: () => gitStateFn({ data: { agentId, stack } }),
+    queryKey: ["git", agentId, stack],
+    // The host fetches and auto-deploys on its own schedule.
+    refetchInterval: 30_000,
+  });
+
+export const hooksQuery = (agentId: string, stack: string) =>
+  queryOptions({
+    queryFn: () => listHooksFn({ data: { agentId, stack } }),
+    queryKey: ["hooks", agentId, stack],
+  });
+
+export const proposalsQuery = (agentId: string, stack: string) =>
+  queryOptions({
+    queryFn: () => listProposalsFn({ data: { agentId, stack } }),
+    queryKey: ["proposals", agentId, stack],
+    // A push lands on the host on its own schedule.
+    refetchInterval: 30_000,
+  });
+
+export const proposalQuery = (agentId: string, stack: string, id: string) =>
+  queryOptions({
+    queryFn: () => proposalDetailFn({ data: { agentId, id, stack } }),
+    queryKey: ["proposal", agentId, stack, id],
   });
 
 export const stackUpdatesQuery = (agentId: string, stack: string) =>

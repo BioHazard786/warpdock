@@ -33,7 +33,7 @@ services:
     volumes:
       - data:/data
     ports:
-      # Only /agent/ws, /agent/stream/* and /stream may be public; route them here from your proxy. Never /internal/*.
+      # Only /agent/ws, /agent/stream/*, /stream and /hooks/* may be public; route them here from your proxy. Never /internal/*.
       - "127.0.0.1:${WARPDOCK_HUB_PORT:-8080}:8080"
     # The web app creates the database on start.
     depends_on:

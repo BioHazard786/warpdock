@@ -82,13 +82,24 @@ func TestLoadRefusesAnythingOutsideTheStack(t *testing.T) {
 		"env_file in a merge":  {"compose.yaml": "x-c: &c\n  env_file: ../secret.env\nservices:\n  web:\n    <<: *c\n    image: busybox\n"},
 		"compose symlink":      {"compose.yaml": "->" + outside},
 		".env symlink":         {"compose.yaml": svc, ".env": "->" + outside},
-		"include":              {"compose.yaml": "include: [other.yaml]\n" + svc, "other.yaml": svc},
+		"include above":        {"compose.yaml": "include: [../other.yaml]\n" + svc},
+		"include absolute":     {"compose.yaml": "include: [" + outside + "]\n" + svc},
+		"include symlink":      {"compose.yaml": "include: [other.yaml]\n" + svc, "other.yaml": "->" + outside},
+		"include subdirectory": {"compose.yaml": "include: [d/other.yaml]\n" + svc, "d/other.yaml": "services: {db: {image: busybox}}\n"},
+		"include remote":       {"compose.yaml": "include: [oci://example.com/x]\n" + svc},
+		"include project dir":  {"compose.yaml": "include: [{path: other.yaml, project_directory: /}]\n" + svc, "other.yaml": "services: {db: {image: busybox}}\n"},
+		"include env_file":     {"compose.yaml": "include: [{path: other.yaml, env_file: x.env}]\n" + svc, "other.yaml": "services: {db: {image: busybox}}\n"},
+		"include conflict":     {"compose.yaml": "include: [other.yaml]\n" + svc, "other.yaml": svc},
+		"include cycle":        {"compose.yaml": "include: [a.yaml]\n" + svc, "a.yaml": "include: [b.yaml]\nservices: {a: {image: busybox}}\n", "b.yaml": "include: [a.yaml]\nservices: {b: {image: busybox}}\n"},
+		"include env escape":   {"compose.yaml": "include: [other.yaml]\n" + svc, "other.yaml": "services: {db: {image: busybox, env_file: ../secret.env}}\n"},
+		"override symlink":     {"compose.yaml": svc, "compose.override.yaml": "->" + outside},
+		"override env escape":  {"compose.yaml": svc, "compose.override.yaml": svc + "    env_file: ../secret.env\n"},
+		"two overrides":        {"compose.yaml": svc, "compose.override.yaml": svc, "compose.override.yml": svc},
 		"extends another file": {"compose.yaml": svc + "    extends: {file: base.yaml, service: b}\n", "base.yaml": svc},
 		"build":                {"compose.yaml": svc + "    build: .\n"},
 		"provider":             {"compose.yaml": "services:\n  web:\n    provider: {type: x}\n"},
 		"models":               {"compose.yaml": svc + "models:\n  m: {model: ai/x}\n"},
 		"label_file":           {"compose.yaml": svc + "    label_file: l.txt\n", "l.txt": "a=b\n"},
-		"override":             {"compose.yaml": svc, "compose.override.yaml": svc},
 		"no compose file":      {"other.yaml": svc},
 	}
 	for name, files := range cases {
@@ -154,7 +165,7 @@ func TestLoadWithProposedFiles(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(root, "app", ".env")); string(b) != "TAG=1.36\n" {
 		t.Error("planning wrote to disk")
 	}
-	for _, bad := range []string{"../x", "/etc/x", "sub/x", "", "."} {
+	for _, bad := range []string{"../x", "/etc/x", "", ".", "a/../../x", "a\\b", ".git/config", "a/.git/x", ".data.failed-1/x", "a/b/c/d/e/f"} {
 		if _, _, err := loadWith(context.Background(), root, "app", map[string][]byte{bad: nil}); err == nil {
 			t.Errorf("file name %q accepted", bad)
 		}
@@ -165,5 +176,56 @@ func TestLoadWithProposedFiles(t *testing.T) {
 	}
 	if _, _, err := loadWith(context.Background(), root, "fresh", map[string][]byte{"compose.yaml": []byte("services:\n  web:\n    image: busybox\n")}); err != nil {
 		t.Errorf("new stack: %v", err)
+	}
+}
+
+func TestLoadMergesTheOverrideFile(t *testing.T) {
+	root := write(t, map[string]string{
+		"compose.yaml":          "services:\n  web:\n    image: busybox:${TAG}\n    environment: {A: base}\n",
+		"compose.override.yaml": "services:\n  web:\n    environment: {A: override, B: x}\n  db:\n    image: busybox\n",
+		".env":                  "TAG=1.37\n",
+	})
+	p, read, err := loadWith(context.Background(), root, "app", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	web := p.Services["web"]
+	if web.Image != "busybox:1.37" || *web.Environment["A"] != "override" || *web.Environment["B"] != "x" || len(p.Services) != 2 {
+		t.Errorf("merge: %s %v %v", web.Image, web.Environment, p.ServiceNames())
+	}
+	if read["compose.override.yaml"] == nil {
+		t.Error("override not recorded as read")
+	}
+}
+
+func TestLoadInlinesIncludes(t *testing.T) {
+	root := write(t, map[string]string{
+		"compose.yaml": "include:\n  - db.yaml\n  - path: cache.yaml\nservices:\n  web:\n    image: busybox\n",
+		"db.yaml":      "services:\n  db:\n    image: busybox:${TAG}\n    env_file: conf/db.env\nvolumes:\n  data: {}\n",
+		"cache.yaml":   "services:\n  cache:\n    image: busybox\n",
+		"conf/db.env":  "PASS=1\n",
+		".env":         "TAG=1.36\n",
+	})
+	// Planning must see the proposed include, not the one on disk.
+	p, read, err := loadWith(context.Background(), root, "app", map[string][]byte{"db.yaml": []byte("services:\n  db:\n    image: busybox:${TAG}-new\n    env_file: conf/db.env\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Services) != 3 || p.Services["db"].Image != "busybox:1.36-new" || *p.Services["db"].Environment["PASS"] != "1" {
+		t.Errorf("services %v, db %s", p.ServiceNames(), p.Services["db"].Image)
+	}
+	if read["db.yaml"] == nil || read["cache.yaml"] == nil || read["conf/db.env"] == nil {
+		t.Errorf("read %v", read)
+	}
+}
+
+func TestLoadNestedProposedFile(t *testing.T) {
+	root := write(t, map[string]string{"compose.yaml": "services:\n  web:\n    image: busybox\n    env_file: conf/app.env\n"})
+	p, _, err := loadWith(context.Background(), root, "app", map[string][]byte{"conf/app.env": []byte("A=2\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *p.Services["web"].Environment["A"] != "2" {
+		t.Error("nested proposed env_file not used")
 	}
 }

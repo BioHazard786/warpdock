@@ -41,6 +41,15 @@ type Ops interface {
 	Files(stack string) (map[string]string, error)
 	Plan(ctx context.Context, stack string, files map[string][]byte) (*stack.Plan, error)
 	PlanRestore(ctx context.Context, stack string, r stack.Restore) (*stack.Plan, error)
+	PlanProposal(ctx context.Context, stack, id string) (*stack.Plan, error)
+	Proposals(stack string) ([]stack.Proposal, error)
+	ProposalFiles(stack, id string) (*stack.ProposalDetail, error)
+	Reject(stack, id string) error
+	GitState(stack string) (*stack.GitState, error)
+	GitLink(stack string, src stack.GitSource) (*stack.GitState, error)
+	GitCheck(ctx context.Context, stack string, force bool) (*stack.GitState, error)
+	GitUnlink(stack string) error
+	Hook(ctx context.Context, stack, mode string) error
 	Deploy(ctx context.Context, stack string, files map[string][]byte, planHash string, o stack.DeployOptions) (*stack.Result, error)
 	History(stack string) ([]stack.Entry, error)
 	DeployLog(stack, id string) (path string, live func() bool, err error)
@@ -279,6 +288,8 @@ func (a *Agent) session(ctx context.Context) error {
 
 type params struct {
 	Stack, Container, Op, PlanHash, By string
+	ID, Proposal                       string
+	URL, Branch, Path, Mode, Interval  string
 	Files                              map[string]string
 	SkipSnapshot                       bool
 	Restore                            *stack.Restore
@@ -326,6 +337,12 @@ func (a *Agent) handle(ctx context.Context, f proto.Frame) (any, error) {
 		files, err := a.Ops.Files(p.Stack)
 		return map[string]any{"files": files}, err
 	case "plan":
+		if p.Proposal != "" {
+			if p.Files != nil || p.Restore != nil {
+				return nil, errors.New("a proposal is deployed as it is, without other files or an undo")
+			}
+			return a.Ops.PlanProposal(ctx, p.Stack, p.Proposal)
+		}
 		if p.Restore != nil {
 			if p.Files != nil {
 				return nil, errors.New("a restore takes its files from the history")
@@ -337,7 +354,7 @@ func (a *Agent) handle(ctx context.Context, f proto.Frame) (any, error) {
 		if !a.startDeploy(p.Stack) {
 			return nil, fmt.Errorf("stack %s is already being deployed", p.Stack)
 		}
-		r, err := a.Ops.Deploy(ctx, p.Stack, bytesOf(p.Files), p.PlanHash, stack.DeployOptions{SkipSnapshot: p.SkipSnapshot, By: p.By, Restore: p.Restore})
+		r, err := a.Ops.Deploy(ctx, p.Stack, bytesOf(p.Files), p.PlanHash, stack.DeployOptions{SkipSnapshot: p.SkipSnapshot, By: p.By, Restore: p.Restore, Proposal: p.Proposal})
 		st := deployStatus{Last: r}
 		if err != nil {
 			st.Error = err.Error()
@@ -357,6 +374,31 @@ func (a *Agent) handle(ctx context.Context, f proto.Frame) (any, error) {
 	case "history":
 		h, err := a.Ops.History(p.Stack)
 		return map[string]any{"deploys": h}, err
+	case "proposals":
+		ps, err := a.Ops.Proposals(p.Stack)
+		return map[string]any{"proposals": ps}, err
+	case "proposal":
+		if p.ID == "" {
+			return nil, errors.New("id is required")
+		}
+		return a.Ops.ProposalFiles(p.Stack, p.ID)
+	case "proposals.reject":
+		if p.ID == "" {
+			return nil, errors.New("id is required")
+		}
+		return struct{}{}, a.Ops.Reject(p.Stack, p.ID)
+	case "git":
+		return a.Ops.GitState(p.Stack)
+	case "git.link":
+		return a.Ops.GitLink(p.Stack, stack.GitSource{URL: p.URL, Branch: p.Branch, Path: p.Path, Mode: p.Mode, Interval: p.Interval})
+	case "git.check":
+		// Asked by a person: the branch's head is proposed again unless it runs or waits already.
+		return a.Ops.GitCheck(ctx, p.Stack, true)
+	case "git.unlink":
+		return struct{}{}, a.Ops.GitUnlink(p.Stack)
+	case "hook":
+		// A pull cut short leaves nothing useful; the hub waits for it to coalesce hook calls.
+		return struct{}{}, a.Ops.Hook(context.WithoutCancel(ctx), p.Stack, p.Mode)
 	case "updates":
 		return a.Ops.UpdateState(p.Stack)
 	case "updates.check":

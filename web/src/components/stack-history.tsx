@@ -29,8 +29,17 @@ import { deployStackFn, planStackFn } from "@/server/functions/stacks";
 /** What happened, in the words of the one who did it; an auto-update has nobody behind it. */
 const VERB: Record<string, string> = {
   deploy: "deployed",
+  git: "deployed a commit to",
+  hook: "deployed, from a hook,",
   restore: "undid a deploy of",
   update: "updated",
+};
+
+/** Deploys nobody asked for in person. */
+const WHO: Record<string, string> = {
+  git: "Git",
+  hook: "A deploy hook",
+  update: "Auto-update",
 };
 
 /** The diff sign and colour of a service change, as in the plan. */
@@ -191,7 +200,7 @@ const Entry = ({
   stack: string;
   undoing: boolean;
 }) => {
-  const who = e.by || (e.trigger === "update" ? "Auto-update" : "Someone");
+  const who = e.by || (WHO[e.trigger] ?? "Someone");
   return (
     // The rail runs from this avatar down to the next; the last entry has none below it.
     <li className="before:bg-border relative flex gap-4 pb-7 before:absolute before:top-10 before:bottom-2 before:left-4 before:w-px last:pb-0 last:before:hidden">
@@ -215,6 +224,14 @@ const Entry = ({
             <OutcomeLabel outcome={e.outcome} />
           </span>
         </div>
+        {e.commit ? (
+          <p className="text-sm">
+            <code className="text-muted-foreground mr-2 font-mono text-xs">
+              {e.commit.slice(0, 7)}
+            </code>
+            {e.message}
+          </p>
+        ) : null}
         <div className="text-muted-foreground flex flex-wrap items-center gap-1.5 text-xs">
           <Changes changes={e.changes} />
           {e.files.map((f) => (

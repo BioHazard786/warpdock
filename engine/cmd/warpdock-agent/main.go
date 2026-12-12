@@ -5,12 +5,15 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"github.com/docker/compose/v5/pkg/api"
@@ -33,6 +36,13 @@ func env(k, def string) string {
 
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	if len(os.Args) > 1 && os.Args[1] == "adopt" {
+		if err := adopt(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "warpdock-agent adopt:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(log); err != nil {
 		log.Error("warpdock-agent stopped", "error", err)
 		os.Exit(1)
@@ -101,6 +111,7 @@ func run(log *slog.Logger) error {
 	}
 	if !pol.ReadOnly() {
 		go m.RunUpdates(ctx, 10*time.Minute)
+		go m.RunGit(ctx, time.Minute)
 	}
 	go m.Watch(ctx)
 	info := host.Info{Name: hostname}
@@ -123,4 +134,61 @@ func selfContainer(ctx context.Context, c *client.Client, hostname string) (id, 
 		return "", ""
 	}
 	return res.Container.ID, res.Container.Config.Labels[api.ProjectLabel]
+}
+
+const adoptUsage = `usage: warpdock-agent adopt                  list Compose projects Warpdock does not manage
+       warpdock-agent adopt <project> <dir>  copy one into the stacks root and plan it`
+
+// adopt brings a Compose project started some other way under Warpdock: it copies the project's
+// files and prints the plan and the policy lines it needs. It never deploys.
+func adopt(args []string) error {
+	if len(args) != 0 && len(args) != 2 {
+		return errors.New(adoptUsage)
+	}
+	pol, err := policy.Load(env("WARPDOCK_POLICY", "/etc/warpdock/policy.yaml"))
+	if err != nil {
+		return err
+	}
+	stacksDir := env("WARPDOCK_STACKS_DIR", "/opt/stacks")
+	g, err := guard.New(env("WARPDOCK_DOCKER_SOCKET", "/var/run/docker.sock"), pol, stacksDir)
+	if err != nil {
+		return err
+	}
+	defer g.Close()
+	look, err := g.Client("")
+	if err != nil {
+		return err
+	}
+	defer look.Close()
+	ctx := context.Background()
+	hostname, _ := os.Hostname()
+	_, selfProject := selfContainer(ctx, look, hostname)
+	m := &stack.Manager{Guard: g, StacksDir: stacksDir, DataDir: env("WARPDOCK_DATA_DIR", "/var/lib/warpdock"), Self: env("WARPDOCK_SELF_STACK", selfProject)}
+	running, err := m.Unmanaged(ctx)
+	if err != nil {
+		return err
+	}
+	if len(args) == 2 {
+		if !slices.ContainsFunc(running, func(r stack.Running) bool { return r.Project == args[0] }) {
+			fmt.Printf("No container of a project named %s runs here: its volumes are found by that name, so check it.\n\n", args[0])
+		}
+		return m.Adopt(ctx, args[0], args[1], os.Stdout)
+	}
+	if len(running) == 0 {
+		fmt.Println("Every Compose project running here is managed by Warpdock already.")
+		return nil
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "PROJECT\tCONTAINERS\tDIRECTORY\tFILES")
+	for _, r := range running {
+		fmt.Fprintf(w, "%s\t%d\t%s\t%s\n", r.Project, r.Containers, r.WorkingDir, r.ConfigFiles)
+	}
+	w.Flush()
+	for _, r := range running {
+		if strings.HasPrefix(r.WorkingDir, "/data/compose/") {
+			fmt.Printf("\n%s is a Portainer stack: its files are in Portainer's data volume (docker volume inspect portainer_data shows where), under compose/%s.\n", r.Project, strings.TrimPrefix(r.WorkingDir, "/data/compose/"))
+		}
+	}
+	fmt.Printf("\nAdopt one with: warpdock-agent adopt <project> <directory>. Paths are as this program sees them.\n")
+	return nil
 }

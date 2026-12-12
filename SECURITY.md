@@ -17,7 +17,7 @@ Whoever controls `docker.sock` controls the host. Most Docker panels hold the so
 
 ### What a compromised panel can do
 
-With full control of web and the hub, an attacker can do what an editor can, on every connected host, **within each host's policy**: deploy, change or take down stacks, turn on auto-update, undo deploys (putting a stack's data back to an older snapshot; what it replaces is snapshotted first, on the host), read their files (including `.env`), read logs, and open shells into containers the policy doesn't single out.
+With full control of web and the hub, an attacker can do what an editor can, on every connected host, **within each host's policy**: deploy, change or take down stacks, turn on auto-update, undo deploys (putting a stack's data back to an older snapshot; what it replaces is snapshotted first, on the host), read their files (including `.env`), link them to a Git repository of its choosing (the same as deploying files it wrote), read logs, and open shells into containers the policy doesn't single out.
 
 ### What it cannot do
 
@@ -48,6 +48,8 @@ Every server call resolves the caller's workspace and role on the server. A work
 - Stack files (including `.env`) stay on the host. The dashboard fetches them only for users allowed to deploy, and never stores them.
 - The hub's internal API needs `WARPDOCK_INTERNAL_KEY` and must not be routed through the proxy.
 - Log and shell streams use one-use tickets valid for 30 seconds, and the hub checks the browser's `Origin`.
+- Git stacks use a deploy key the agent makes on the host, one per stack. Only its public half leaves the host; the panel never holds Git credentials, and URLs with credentials are refused. The SSH server's key is trusted on first use and a change stops all fetches. A commit's files are read from Git objects, never checked out, so a repository cannot plant symlinks; they then go through the same plan, policy and guard as any deploy.
+- Deploy hooks (`POST /hooks/{id}`) are the only unauthenticated-by-session endpoint that changes anything. Each needs its own secret (HMAC of the body, or the token itself), stored sealed; an unknown hook and a bad signature look the same. A valid call can only make the host check the sources the stack already has (its Git branch or its image tags) and, as the hook was made, propose or deploy what it finds. It can never send files or choose images, and everything it deploys passes the same plan, policy, guard and health gate. Calls coalesce, so flooding a hook runs at most one check after the current one.
 
 ### Containers
 
