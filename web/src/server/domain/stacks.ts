@@ -7,12 +7,19 @@ import { member, user } from "@/db/auth-schema";
 import type { Db } from "@/db/client";
 import { agents } from "@/db/schema";
 import type { JsonObject } from "@/db/schema";
+import { can } from "@/lib/access";
 import { isFilePath } from "@/lib/file-path";
 import type { Hub } from "@/server/hub-client";
 
-import { requirePermission } from "./actor";
+import {
+  ForbiddenError,
+  mayAccess,
+  NotFoundError,
+  requirePermission,
+  requireStack,
+} from "./actor";
 import type { Actor } from "./actor";
-import { ownedAgent } from "./agents";
+import { ownedAgent, ownedStack } from "./agents";
 import { recordAudit } from "./audit";
 
 // Mirrors engine/internal/stack (ops.go, plan.go, deploy.go).
@@ -30,6 +37,8 @@ export interface ContainerInfo {
 }
 export interface StackInfo {
   containers: ContainerInfo[];
+  /** policy.yaml gives it rights beyond the default: whoever deploys it may control the host. */
+  elevated?: boolean;
   managed: boolean;
   name: string;
   /** Proposals waiting for a human. */
@@ -216,12 +225,15 @@ export const containerInput = z.object({
   agentId: z.string().min(1),
   container: z.string().min(1),
   op: z.enum(["start", "stop", "restart"]),
+  /** The container's stack; needed from a member who is limited to some stacks. */
+  stack: stackName.optional(),
 });
 export const streamInput = z.discriminatedUnion("method", [
   z.object({
     agentId: z.string().min(1),
     container: z.string().min(1),
     method: z.enum(["logs", "exec", "stats"]),
+    stack: stackName.optional(),
   }),
   // A deploy's output: deploy `id`, or with `wait` the one about to start.
   z.object({
@@ -265,8 +277,11 @@ export const listStacks = async (db: Db, hub: Hub, actor: Actor) => {
     .from(agents)
     .where(eq(agents.organizationId, actor.orgId))
     .orderBy(asc(agents.name));
+  const theirs = hosts.filter(
+    (h) => actor.grants?.some((g) => g.startsWith(`${h.id}/`)) ?? true
+  );
   return Promise.all(
-    hosts.map(async (h) => {
+    theirs.map(async (h) => {
       try {
         const inv = (await hub.call(
           h.id,
@@ -274,7 +289,13 @@ export const listStacks = async (db: Db, hub: Hub, actor: Actor) => {
           {},
           INVENTORY_TIMEOUT_MS
         )) as Inventory;
-        return { ...h, ...inv, error: null };
+        const shown = actor.grants
+          ? {
+              containers: [],
+              stacks: inv.stacks.filter((x) => mayAccess(actor, h.id, x.name)),
+            }
+          : inv;
+        return { ...h, ...shown, error: null };
       } catch (error) {
         return {
           ...h,
@@ -296,7 +317,7 @@ export const stackFiles = async (
 ) => {
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, stack } = target.parse(input);
-  await ownedAgent(db, actor, agentId);
+  await ownedStack(db, actor, agentId, stack);
   const res = (await hub.call(agentId, "files", { stack })) as {
     files: Record<string, string>;
   };
@@ -311,7 +332,7 @@ export const planStack = async (
 ) => {
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, ...params } = planInput.parse(input);
-  await ownedAgent(db, actor, agentId);
+  await ownedStack(db, actor, agentId, params.stack);
   return (await hub.call(agentId, "plan", params)) as Plan;
 };
 
@@ -323,7 +344,7 @@ export const deployStack = async (
 ) => {
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, ...params } = deployInput.parse(input);
-  const host = await ownedAgent(db, actor, agentId);
+  const host = await ownedStack(db, actor, agentId, params.stack);
   const action = params.proposal ? "stack.approve" : "stack.deploy";
   return audited(
     db,
@@ -355,7 +376,7 @@ export const gitState = async (
 ) => {
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, stack } = target.parse(input);
-  await ownedAgent(db, actor, agentId);
+  await ownedStack(db, actor, agentId, stack);
   return (await hub.call(agentId, "git", { stack })) as GitState | null;
 };
 
@@ -367,7 +388,7 @@ export const linkGit = async (
 ) => {
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, ...params } = gitLinkInput.parse(input);
-  const host = await ownedAgent(db, actor, agentId);
+  const host = await ownedStack(db, actor, agentId, params.stack);
   return audited(
     db,
     actor,
@@ -387,7 +408,7 @@ export const checkGit = async (
 ) => {
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, stack } = target.parse(input);
-  const host = await ownedAgent(db, actor, agentId);
+  const host = await ownedStack(db, actor, agentId, stack);
   return audited(
     db,
     actor,
@@ -406,7 +427,7 @@ export const unlinkGit = async (
 ) => {
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, stack } = target.parse(input);
-  const host = await ownedAgent(db, actor, agentId);
+  const host = await ownedStack(db, actor, agentId, stack);
   await audited(db, actor, "stack.git-unlink", `${host.name}/${stack}`, () =>
     hub.call(agentId, "git.unlink", { stack })
   );
@@ -421,11 +442,16 @@ export const listProposals = async (
 ): Promise<Proposal[]> => {
   requirePermission(actor, { stack: ["read"] });
   const { agentId, stack } = target.parse(input);
-  await ownedAgent(db, actor, agentId);
+  await ownedStack(db, actor, agentId, stack);
   const res = (await hub.call(agentId, "proposals", { stack })) as {
     proposals: Proposal[];
   };
-  return res.proposals;
+  // A client sees that something waits, not the team's commit messages and names.
+  return can(actor.role, { stack: ["logs"] })
+    ? res.proposals
+    : res.proposals.map(
+        ({ author: _a, commit: _c, message: _m, ...rest }) => rest
+      );
 };
 
 /** A proposal's files: like the stack's own, they can hold secrets. */
@@ -437,7 +463,7 @@ export const proposalDetail = async (
 ) => {
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, ...params } = proposalInput.parse(input);
-  await ownedAgent(db, actor, agentId);
+  await ownedStack(db, actor, agentId, params.stack);
   return (await hub.call(agentId, "proposal", params)) as ProposalDetail;
 };
 
@@ -449,7 +475,7 @@ export const rejectProposal = async (
 ) => {
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, ...params } = proposalInput.parse(input);
-  const host = await ownedAgent(db, actor, agentId);
+  const host = await ownedStack(db, actor, agentId, params.stack);
   await audited(
     db,
     actor,
@@ -469,7 +495,7 @@ export const deployStatus = async (
 ) => {
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, stack } = target.parse(input);
-  await ownedAgent(db, actor, agentId);
+  await ownedStack(db, actor, agentId, stack);
   return (await hub.call(
     agentId,
     "deploy.status",
@@ -490,7 +516,7 @@ export const stackHistory = async (
 ): Promise<HistoryEntry[]> => {
   requirePermission(actor, { stack: ["logs"] });
   const { agentId, stack } = target.parse(input);
-  await ownedAgent(db, actor, agentId);
+  await ownedStack(db, actor, agentId, stack);
   const { deploys } = (await hub.call(agentId, "history", { stack })) as {
     deploys: HistoryEntry[];
   };
@@ -562,7 +588,7 @@ export const stackUpdates = async (
 ) => {
   requirePermission(actor, { stack: [check ? "deploy" : "read"] });
   const { agentId, stack } = target.parse(input);
-  await ownedAgent(db, actor, agentId);
+  await ownedStack(db, actor, agentId, stack);
   return (await hub.call(
     agentId,
     check ? "updates.check" : "updates",
@@ -580,7 +606,7 @@ export const pullUpdates = async (
 ) => {
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, ...params } = pullInput.parse(input);
-  const host = await ownedAgent(db, actor, agentId);
+  const host = await ownedStack(db, actor, agentId, params.stack);
   return audited(
     db,
     actor,
@@ -599,7 +625,7 @@ export const setUpdatePolicy = async (
 ) => {
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, ...params } = policyInput.parse(input);
-  const host = await ownedAgent(db, actor, agentId);
+  const host = await ownedStack(db, actor, agentId, params.stack);
   return audited(
     db,
     actor,
@@ -618,7 +644,7 @@ export const stackAction = async (
 ) => {
   requirePermission(actor, { stack: ["operate"] });
   const { agentId, ...params } = actionInput.parse(input);
-  const host = await ownedAgent(db, actor, agentId);
+  const host = await ownedStack(db, actor, agentId, params.stack);
   await audited(
     db,
     actor,
@@ -628,6 +654,38 @@ export const stackAction = async (
   );
 };
 
+/**
+ * A limited member's container must be shown to be in a stack of theirs: found by full ID or name
+ * under it in the host's inventory, and passed on by ID, which (like its stack) never changes.
+ */
+const grantedContainer = async (
+  hub: Hub,
+  actor: Actor,
+  agentId: string,
+  stack: string | undefined,
+  container: string
+) => {
+  if (actor.grants === null) {
+    return container;
+  }
+  if (!stack) {
+    throw new ForbiddenError("You do not have access to this container.");
+  }
+  const inv = (await hub.call(
+    agentId,
+    "inventory",
+    {},
+    INVENTORY_TIMEOUT_MS
+  )) as Inventory;
+  const found = inv.stacks
+    .find((s) => s.name === stack)
+    ?.containers.find((c) => c.id === container || c.name === container);
+  if (!found) {
+    throw new NotFoundError("Container not found.");
+  }
+  return found.id;
+};
+
 export const containerAction = async (
   db: Db,
   hub: Hub,
@@ -635,14 +693,14 @@ export const containerAction = async (
   input: unknown
 ) => {
   requirePermission(actor, { stack: ["operate"] });
-  const { agentId, ...params } = containerInput.parse(input);
+  const { agentId, container, op, stack } = containerInput.parse(input);
+  if (stack) {
+    requireStack(actor, agentId, stack);
+  }
   const host = await ownedAgent(db, actor, agentId);
-  await audited(
-    db,
-    actor,
-    `container.${params.op}`,
-    `${host.name}/${params.container}`,
-    () => hub.call(agentId, "container", params)
+  const id = await grantedContainer(hub, actor, agentId, stack, container);
+  await audited(db, actor, `container.${op}`, `${host.name}/${container}`, () =>
+    hub.call(agentId, "container", { container: id, op })
   );
 };
 
@@ -660,14 +718,18 @@ export const streamTicket = async (
   requirePermission(actor, {
     stack: [needed[req.method] as "exec" | "logs" | "read"],
   });
+  if (req.stack) {
+    requireStack(actor, req.agentId, req.stack);
+  }
   const host = await ownedAgent(db, actor, req.agentId);
   if (req.method === "deploy") {
     const { agentId, method, ...params } = req;
     return hub.ticket(agentId, method, params);
   }
-  const { agentId, container, method } = req;
+  const { agentId, container, method, stack } = req;
+  const id = await grantedContainer(hub, actor, agentId, stack, container);
   const ticket = await hub.ticket(agentId, method, {
-    container,
+    container: id,
     // Always sent; the viewer decides whether to show them.
     ...(method === "logs" ? { timestamps: true } : {}),
   });

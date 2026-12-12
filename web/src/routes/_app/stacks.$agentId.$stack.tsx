@@ -56,7 +56,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { stackStatus } from "@/lib/format";
 import type { Tone } from "@/lib/format";
-import { deployStatusQuery, stacksQuery } from "@/lib/queries";
+import { deployStatusQuery, sessionQuery, stacksQuery } from "@/lib/queries";
 import { useCan } from "@/lib/use-actor";
 import { useStackMutation } from "@/lib/use-stack-mutation";
 import type { ContainerInfo, DeployStatus } from "@/server/domain/stacks";
@@ -389,6 +389,7 @@ const StackTabs = ({
           {hasContainers ? (
             <ContainerTable
               agentId={agentId}
+              stack={stack}
               canLogs={canLogs}
               canOperate={canOperate}
               canShell={canShell}
@@ -417,6 +418,7 @@ const StackTabs = ({
             {running.map((c) => (
               <ContainerStats
                 agentId={agentId}
+                stack={stack}
                 container={c.name}
                 key={c.name}
               />
@@ -463,6 +465,7 @@ const StackTabs = ({
             {(c, picker) => (
               <LogStream
                 agentId={agentId}
+                stack={stack}
                 containers={c === ALL ? containers.map((x) => x.name) : [c]}
                 picker={picker}
                 title={c === ALL ? "All containers" : c}
@@ -488,7 +491,7 @@ const StackTabs = ({
                     </CodeBlockTitle>
                   )}
                 </CodeBlockHeader>
-                <Terminal agentId={agentId} container={c} />
+                <Terminal agentId={agentId} container={c} stack={stack} />
               </CodeBlock>
             )}
           </StreamTab>
@@ -501,7 +504,22 @@ const StackTabs = ({
 const StackPage = () => {
   const { agentId, stack } = Route.useParams();
   const { data: hosts } = useSuspenseQuery(stacksQuery);
+  const { data: session } = useSuspenseQuery(sessionQuery);
   const allowed = useCan();
+  // Without this, a stack outside a member's grants looks like one not deployed yet.
+  const grants = session?.actor?.grants;
+  if (grants && !grants.includes(`${agentId}/${stack}`)) {
+    return (
+      <EmptyState
+        action={
+          <Link className={buttonVariants({ variant: "outline" })} to="/">
+            Back to stacks
+          </Link>
+        }
+        title="Stack not found"
+      />
+    );
+  }
 
   const host = hosts.find((h) => h.id === agentId);
   if (!host) {

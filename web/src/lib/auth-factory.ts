@@ -73,7 +73,7 @@ export const createAuth = (config: AuthConfig) =>
             if (config.localAgentToken) {
               await registerLocalAgent(
                 config.db,
-                { orgId: org.id, role: "owner", userId: user.id },
+                { grants: null, orgId: org.id, role: "owner", userId: user.id },
                 config.localAgentToken
               );
             }

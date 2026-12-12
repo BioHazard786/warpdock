@@ -3,6 +3,7 @@ import { queryOptions } from "@tanstack/react-query";
 import { listAuditFn } from "@/server/functions/admin";
 import { hostStatsFn, listAgentsFn } from "@/server/functions/agents";
 import { listChannelsFn, listEventsFn } from "@/server/functions/alerts";
+import { listLimitsFn } from "@/server/functions/grants";
 import { listHooksFn } from "@/server/functions/hooks";
 import { getSessionFn } from "@/server/functions/session";
 import {
@@ -111,3 +112,9 @@ export const auditQuery = queryOptions({
   queryFn: () => listAuditFn(),
   queryKey: ["audit"],
 });
+
+export const limitsQuery = (orgId: string) =>
+  queryOptions({
+    queryFn: () => listLimitsFn(),
+    queryKey: ["limits", orgId],
+  });

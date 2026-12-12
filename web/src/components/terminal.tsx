@@ -9,9 +9,11 @@ const CHUNK = 16_384;
 /** A shell in a container through the hub (protocol §5); closes the socket on unmount. */
 export const Terminal = ({
   agentId,
+  stack,
   container,
 }: {
   agentId: string;
+  stack: string;
   container: string;
 }) => {
   const box = useRef<HTMLDivElement>(null);
@@ -49,7 +51,10 @@ export const Terminal = ({
       const fail = (message: string) =>
         term.write(`\r\n\u001B[31m${message}\u001B[0m\r\n`);
       try {
-        ws = await openStream({ agentId, container, method: "exec" }, signal);
+        ws = await openStream(
+          { agentId, container, method: "exec", stack },
+          signal
+        );
       } catch (error) {
         if (!signal.aborted) {
           fail(error instanceof Error ? error.message : String(error));
@@ -94,7 +99,7 @@ export const Terminal = ({
       abort.abort();
       cleanup();
     };
-  }, [agentId, container]);
+  }, [agentId, stack, container]);
 
   return (
     <div

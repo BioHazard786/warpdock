@@ -51,13 +51,16 @@ export const NAV = [
 export type NavItem = (typeof NAV)[number]["items"][number];
 
 /** Groups with only the items this role may read; empty groups are dropped. */
-export const visibleNav = (role: string | undefined) =>
+export const visibleNav = (role: string | undefined, limited = false) =>
   NAV.map((g) => ({
     group: g.group,
     tint: g.tint,
     items: g.items.filter(
       (n) =>
-        !("perm" in n) ||
-        (role && can(role, { [n.perm]: ["action" in n ? n.action : "read"] }))
+        // The audit log is about the whole workspace.
+        !(limited && "perm" in n && n.perm === "audit") &&
+        (!("perm" in n) ||
+          (role &&
+            can(role, { [n.perm]: ["action" in n ? n.action : "read"] })))
     ),
   })).filter((g) => g.items.length > 0);

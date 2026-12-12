@@ -1,5 +1,5 @@
 import { IconTrash } from "@tabler/icons-react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
 
 import { ConfirmAction } from "@/components/confirm-action";
 import { EntityAvatar } from "@/components/entity-avatar";
@@ -18,7 +18,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { UsageRings } from "@/components/usage-rings";
 import { When } from "@/components/when";
 import { formatBytes, formatDuration } from "@/lib/format";
-import { hostStatsQuery } from "@/lib/queries";
+import { hostStatsQuery, sessionQuery } from "@/lib/queries";
 import type { Usage } from "@/lib/usage";
 import { share, usageLevel } from "@/lib/usage";
 import type { HostStats } from "@/server/domain/agents";
@@ -65,11 +65,14 @@ const verdict = (host: Host, stats: HostStats | undefined) => {
     : { label: `${worst?.label} ${level.label}`, status: level.tone };
 };
 
-const notice = (host: Host, error: Error | null) => {
+const notice = (host: Host, limited: boolean, error: Error | null) => {
   if (!host.online) {
     return host.lastSeenAt
       ? "Its agent is not connected. Containers on it keep running."
       : "Waiting for its agent to connect for the first time.";
+  }
+  if (limited) {
+    return "Resources are shown to members who see the whole workspace.";
   }
   return error?.message.includes("unknown method")
     ? "Update this host's agent to see its resources."
@@ -117,10 +120,15 @@ export const HostCard = ({
   /** Left out for those who may not remove hosts. */
   onRemove?: () => void;
 }) => {
-  const query = useQuery({ ...hostStatsQuery(host.id), enabled: host.online });
+  const { data: session } = useSuspenseQuery(sessionQuery);
+  const limited = Boolean(session?.actor?.grants);
+  const query = useQuery({
+    ...hostStatsQuery(host.id),
+    enabled: host.online && !limited,
+  });
   // An offline host's last figures would pass for current ones.
   const stats = host.online ? query.data : undefined;
-  const message = stats ? undefined : notice(host, query.error);
+  const message = stats ? undefined : notice(host, limited, query.error);
   return (
     <Item className="content-start" role="listitem" variant="outline">
       <ItemMedia variant="image">
@@ -128,7 +136,7 @@ export const HostCard = ({
       </ItemMedia>
       <ItemContent className="min-w-0">
         <ItemTitle className="block max-w-full truncate">{host.name}</ItemTitle>
-        <ItemDescription className="line-clamp-1 text-xs font-mono">
+        <ItemDescription className="line-clamp-1 font-mono text-xs">
           {stats ? `${stats.name} · ${stats.os}` : null}
           {!stats && host.lastSeenAt ? (
             <>

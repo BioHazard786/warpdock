@@ -53,6 +53,7 @@ const Reach = ({ ports, urls }: { ports?: string[]; urls?: string[] }) => (
 
 const ContainerRow = ({
   agentId,
+  stack,
   c,
   canLogs,
   canOperate,
@@ -60,11 +61,12 @@ const ContainerRow = ({
   onOpen,
 }: Rights & {
   agentId: string;
+  stack: string;
   c: ContainerInfo;
   onOpen: (tab: "logs" | "shell") => void;
 }) => {
   const act = useStackMutation((op: "start" | "stop" | "restart") =>
-    containerActionFn({ data: { agentId, container: c.name, op } })
+    containerActionFn({ data: { agentId, container: c.name, op, stack } })
   );
   const isRunning = c.state === "running";
   return (
@@ -121,11 +123,13 @@ const ContainerRow = ({
 
 export const ContainerTable = ({
   agentId,
+  stack,
   containers,
   onOpen,
   ...rights
 }: Rights & {
   agentId: string;
+  stack: string;
   containers: ContainerInfo[];
   onOpen: (tab: "logs" | "shell", container: string) => void;
 }) => (
@@ -145,6 +149,7 @@ export const ContainerTable = ({
         {containers.map((c) => (
           <ContainerRow
             agentId={agentId}
+            stack={stack}
             c={c}
             key={c.id}
             onOpen={(tab) => onOpen(tab, c.name)}

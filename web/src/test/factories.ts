@@ -48,5 +48,5 @@ export const makeActor = async (
     role,
     userId: u.id,
   });
-  return { orgId: org, role, userId: u.id };
+  return { grants: null, orgId: org, role, userId: u.id };
 };

@@ -5,7 +5,7 @@ import type { Db } from "@/db/client";
 import { auditLog } from "@/db/schema";
 import type { JsonObject } from "@/db/schema";
 
-import { requirePermission } from "./actor";
+import { requirePermission, requireUnlimited } from "./actor";
 import type { Actor } from "./actor";
 
 export const recordAudit = async (
@@ -26,6 +26,7 @@ export const recordAudit = async (
 
 export const listAudit = async (db: Db, actor: Actor, limit = 200) => {
   requirePermission(actor, { audit: ["read"] });
+  requireUnlimited(actor);
   return db
     .select({
       action: auditLog.action,

@@ -13,6 +13,8 @@ import { ConfirmAction } from "@/components/confirm-action";
 import { EntityAvatar } from "@/components/entity-avatar";
 import { RadioCards } from "@/components/radio-cards";
 import { SimpleSelect } from "@/components/simple-select";
+import { StackAccess } from "@/components/stack-access";
+import type { StackGrant } from "@/components/stack-access";
 import { PageHeader, Section, SubmitButton } from "@/components/status";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -24,6 +26,15 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import {
   InputGroup,
@@ -41,11 +52,12 @@ import {
 } from "@/components/ui/item";
 import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "@/components/ui/toast";
-import { ORG_ROLES } from "@/lib/access";
+import { can, ORG_ROLES } from "@/lib/access";
 import type { OrgRole } from "@/lib/access";
 import { authClient } from "@/lib/auth-client";
-import { sessionQuery } from "@/lib/queries";
+import { limitsQuery, sessionQuery } from "@/lib/queries";
 import { useCan } from "@/lib/use-actor";
+import { setLimitFn } from "@/server/functions/grants";
 
 const ROLE_HELP: Record<OrgRole, string> = {
   admin: "Everything except deleting the workspace",
@@ -78,12 +90,80 @@ const copyInvite = async (invitationId: string) => {
   toast.add({ title: "Invite link copied", type: "success" });
 };
 
+/** Owners and admins see every stack, whatever was set for them. */
+const limitable = (role: string) => !can(role, { member: ["update"] });
+
+const summary = (stacks: StackGrant[] | null) => {
+  if (!stacks) {
+    return "All stacks";
+  }
+  return stacks.length === 1 ? "1 stack" : `${stacks.length} stacks`;
+};
+
+/** A member's or invitee's stacks, edited in a dialog. */
+const AccessButton = ({
+  email,
+  value,
+  onSave,
+}: {
+  email: string;
+  value: StackGrant[] | null;
+  onSave: (stacks: StackGrant[] | null) => Promise<unknown>;
+}) => {
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState(value);
+  return (
+    <Dialog
+      onOpenChange={(next) => {
+        setDraft(value);
+        setOpen(next);
+      }}
+      open={open}
+    >
+      <DialogTrigger render={<Button size="sm" variant="outline" />}>
+        {summary(value)}
+        <span className="sr-only">: change what {email} sees</span>
+      </DialogTrigger>
+      <DialogContent className="max-h-[85svh] overflow-y-auto sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>Stacks</DialogTitle>
+          <DialogDescription>
+            What {email} sees. Their role says what they may do with it.
+          </DialogDescription>
+        </DialogHeader>
+        <StackAccess onChange={setDraft} value={draft} />
+        <DialogFooter>
+          <Button
+            onClick={async () => {
+              await onSave(draft);
+              setOpen(false);
+            }}
+          >
+            Save
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+};
+
 const MembersPage = () => {
   const { data: session } = useSuspenseQuery(sessionQuery);
   const orgId = session?.actor?.orgId ?? "";
   const allowed = useCan();
   const queryClient = useQueryClient();
   const [role, setRole] = useState<OrgRole>("client");
+  const [stacks, setStacks] = useState<StackGrant[] | null>(null);
+  const canManage = allowed({ member: ["update"] });
+  const limits = useQuery({ ...limitsQuery(orgId), enabled: canManage });
+  const stacksOf = (email: string) =>
+    limits.data?.find((l) => l.email === email.toLowerCase())?.stacks ?? null;
+  const limit = useMutation({
+    mutationFn: (v: { email: string; stacks: StackGrant[] | null }) =>
+      setLimitFn({ data: v }),
+    onError: (e) => toast.add({ title: e.message, type: "error" }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["limits"] }),
+  });
   const org = useQuery({
     queryFn: async () =>
       unwrap(
@@ -96,14 +176,22 @@ const MembersPage = () => {
   const refresh = () =>
     queryClient.invalidateQueries({ queryKey: ["org", orgId] });
   const invite = useMutation({
-    mutationFn: async (email: string) =>
-      unwrap(
+    mutationFn: async (email: string) => {
+      // Before the invitation: there is no moment in which the invitee could accept it unlimited.
+      if (canManage) {
+        await limit.mutateAsync({
+          email,
+          stacks: limitable(role) ? stacks : null,
+        });
+      }
+      return unwrap(
         await authClient.organization.inviteMember({
           email,
           organizationId: orgId,
           role,
         })
-      ),
+      );
+    },
     onError: (e) => toast.add({ title: e.message, type: "error" }),
     onSuccess: async () => {
       toast.add({
@@ -141,8 +229,6 @@ const MembersPage = () => {
     onError: (e) => toast.add({ title: e.message, type: "error" }),
     onSuccess: refresh,
   });
-  const canManage = allowed({ member: ["update"] });
-
   const submit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const formEl = e.currentTarget;
@@ -202,6 +288,12 @@ const MembersPage = () => {
                     value={role}
                   />
                 </Field>
+                {canManage && limitable(role) ? (
+                  <Field>
+                    <FieldLabel>Stacks</FieldLabel>
+                    <StackAccess onChange={setStacks} value={stacks} />
+                  </Field>
+                ) : null}
               </FieldGroup>
             </form>
           </CardContent>
@@ -233,6 +325,18 @@ const MembersPage = () => {
                 <ItemActions>
                   {canManage && m.userId !== session?.user.id ? (
                     <>
+                      {limitable(m.role) && limits.data ? (
+                        <AccessButton
+                          email={m.user.email}
+                          onSave={(v) =>
+                            limit.mutateAsync({
+                              email: m.user.email,
+                              stacks: v,
+                            })
+                          }
+                          value={stacksOf(m.user.email)}
+                        />
+                      ) : null}
                       <div className="w-32">
                         <SimpleSelect
                           id={`role-${m.id}`}
@@ -287,6 +391,15 @@ const MembersPage = () => {
                   </ItemDescription>
                 </ItemContent>
                 <ItemActions>
+                  {canManage && limitable(inv.role ?? "") && limits.data ? (
+                    <AccessButton
+                      email={inv.email}
+                      onSave={(v) =>
+                        limit.mutateAsync({ email: inv.email, stacks: v })
+                      }
+                      value={stacksOf(inv.email)}
+                    />
+                  ) : null}
                   <Button
                     onClick={() => copyInvite(inv.id)}
                     size="sm"

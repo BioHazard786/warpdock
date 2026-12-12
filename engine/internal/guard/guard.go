@@ -97,6 +97,9 @@ func (g *Guard) Client(stack string) (*client.Client, error) {
 	)
 }
 
+// Elevated reports whether the policy gives the stack rights beyond the default.
+func (g *Guard) Elevated(stack string) bool { return g.policy.Elevated(stack) }
+
 // Owners answers the policy's lookups straight from Docker.
 func (g *Guard) Owners() policy.Owners { return owners{g.docker, g.Self} }
 

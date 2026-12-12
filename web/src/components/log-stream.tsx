@@ -69,7 +69,7 @@ const copyText = (lines: Merged[], stamped: boolean, named: boolean) =>
     .join("\n");
 
 /** Follows the logs of some containers through the hub (protocol §5); closes the sockets on unmount. */
-const useLogs = (agentId: string, containers: string[]) => {
+const useLogs = (agentId: string, stack: string, containers: string[]) => {
   const [logs, setLogs] = useState<Record<string, Log>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   // Container names cannot hold a newline.
@@ -113,7 +113,7 @@ const useLogs = (agentId: string, containers: string[]) => {
     };
     const open = async (name: string) => {
       const ws = await openStream(
-        { agentId, container: name, method: "logs" },
+        { agentId, container: name, method: "logs", stack },
         signal
       );
       sockets.push(ws);
@@ -141,24 +141,26 @@ const useLogs = (agentId: string, containers: string[]) => {
         ws.close();
       }
     };
-  }, [agentId, names]);
+  }, [agentId, stack, names]);
 
   return { errors, logs };
 };
 
 export const LogStream = ({
   agentId,
+  stack,
   containers,
   picker,
   title,
 }: {
   agentId: string;
+  stack: string;
   containers: string[];
   /** Shown in the header in place of the title, to switch containers. */
   picker?: ReactNode;
   title: string;
 }) => {
-  const { errors, logs } = useLogs(agentId, containers);
+  const { errors, logs } = useLogs(agentId, stack, containers);
   const [isNumbered, setIsNumbered] = useState(true);
   const [isStamped, setIsStamped] = useState(true);
   const [isWrapped, setIsWrapped] = useState(true);

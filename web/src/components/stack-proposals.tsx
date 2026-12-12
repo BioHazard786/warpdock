@@ -119,8 +119,9 @@ const FileDiff = ({
 );
 
 const title = (p: Proposal) =>
+  // Clients are not told which commit.
   p.source === "git"
-    ? `Commit ${p.commit?.slice(0, 7) ?? ""} is waiting for approval`
+    ? `${p.commit ? `Commit ${p.commit.slice(0, 7)}` : "A change"} is waiting for approval`
     : "A deploy hook pulled new images, waiting for approval";
 
 /** Each file the proposal changes, as a diff against what the stack has now. */

@@ -57,6 +57,7 @@ var escapes = map[string]string{
 	"foreign-volume":      svc + "    volumes: ['vol:/v']\nvolumes:\n  vol:\n    external: true\n    name: victim_data\n",
 	"foreign-network":     svc + "    networks: [n]\nnetworks:\n  n:\n    external: true\n    name: victim_net\n",
 	"symlink-bind":        svc + "    volumes: ['./root:/host']\n",
+	"sibling-folder":      svc + "    volumes: ['../wdesc-symlink-bind:/v']\n",
 	"env-file-host":       svc + "    env_file: /etc/hostname\n",
 	"env-file-symlink":    svc + "    env_file: ./root/etc/hostname\n",
 	"agent-env":           svc + "    environment: [HOME_OF_AGENT=${HOME:?agent environment leaked}]\n",

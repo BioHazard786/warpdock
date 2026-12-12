@@ -222,9 +222,11 @@ const memoryHint = (last: Point | undefined) => {
 /** A running container's resource use, live while shown. */
 export const ContainerStats = ({
   agentId,
+  stack,
   container,
 }: {
   agentId: string;
+  stack: string;
   container: string;
 }) => {
   const [points, setPoints] = useState<Point[]>([]);
@@ -236,7 +238,10 @@ export const ContainerStats = ({
     const { signal } = abort;
     const decoder = new TextDecoder();
     const open = async () => {
-      ws = await openStream({ agentId, container, method: "stats" }, signal);
+      ws = await openStream(
+        { agentId, container, method: "stats", stack },
+        signal
+      );
       ws.addEventListener("message", (e) => {
         if (typeof e.data === "string") {
           setError(errorOf(e.data));
@@ -257,7 +262,7 @@ export const ContainerStats = ({
       abort.abort();
       ws?.close();
     };
-  }, [agentId, container]);
+  }, [agentId, stack, container]);
 
   const last = points.at(-1);
   const end = last?.t ?? 0;

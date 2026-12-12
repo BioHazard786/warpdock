@@ -37,15 +37,17 @@ import { toggleTheme } from "@/lib/theme";
 export const CommandMenu = ({
   onSignOut,
   role,
+  limited,
 }: {
   onSignOut: () => void;
   role: string | undefined;
+  limited: boolean;
 }) => {
   const [open, setOpen] = useState(false);
   const navigate = useNavigate();
   const { toggleSidebar } = useSidebar();
   const format = useFormatForDisplay();
-  const groups = visibleNav(role);
+  const groups = visibleNav(role, limited);
   const { data: hosts } = useQuery({ ...stacksQuery, enabled: open });
   const stacks = hosts?.flatMap((h) =>
     h.stacks.map((s) => ({ agentId: h.id, host: h.name, name: s.name }))

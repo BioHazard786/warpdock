@@ -137,6 +137,7 @@ type StackInfo struct {
 	Containers []ContainerInfo `json:"containers"`
 	Updates    int             `json:"updates,omitempty"`   // newer images waiting, held ones aside
 	Proposals  int             `json:"proposals,omitempty"` // proposals waiting for a human
+	Elevated   bool            `json:"elevated,omitempty"`  // policy.yaml gives it rights beyond the default
 }
 
 type ContainerInfo struct {
@@ -183,6 +184,7 @@ func (m *Manager) Inventory(ctx context.Context) (*Inventory, error) {
 		}
 		managed := m.managed(name)
 		info := StackInfo{Name: name, Managed: managed, WorkingDir: dir, Containers: []ContainerInfo{}}
+		info.Elevated = m.Guard.Elevated(name)
 		if managed {
 			info.Updates = m.waiting(name)
 			if ps, err := m.Proposals(name); err == nil {

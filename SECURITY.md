@@ -41,6 +41,10 @@ So the worst a compromised panel can do on a host with the default policy is wha
 
 Every server call resolves the caller's workspace and role on the server. A workspace's hosts are only reachable through that workspace; the web app checks the host belongs to it before calling the hub. Tests cover both.
 
+### Between stacks
+
+A member can be limited to some stacks. The web app checks this on every call, and a test fails if a new function is added without the check. What makes it a boundary for someone who may deploy is the host's default policy: a compose file cannot use another stack's volumes, networks, namespaces, containers or directory. That stops holding for a stack `policy.yaml` gives more rights (the panel marks those), across a network the policy shares between stacks, and for private images the host is logged in to. The limit lives in the panel: unlike the policy, a compromised panel ignores it.
+
 ### Secrets
 
 - Agent tokens are 32 random bytes, shown once, stored as SHA-256. Removing the host revokes the token within 20 seconds.

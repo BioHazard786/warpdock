@@ -1,9 +1,10 @@
 import { asc, eq } from "drizzle-orm";
 
-import { member, organization } from "@/db/auth-schema";
+import { member, organization, user } from "@/db/auth-schema";
 import type { Db } from "@/db/client";
 
 import type { Actor } from "./actor";
+import { loadGrants } from "./grants";
 
 /**
  * Picks the organization a request acts in: the session's active one if the
@@ -27,8 +28,18 @@ export const resolveActor = async (
     .orderBy(asc(member.createdAt));
   const current =
     organizations.find((o) => o.id === activeOrgId) ?? organizations[0];
-  const actor: Actor | null = current
-    ? { orgId: current.id, role: current.role, userId }
-    : null;
+  let actor: Actor | null = null;
+  if (current) {
+    const [who] = await db
+      .select({ email: user.email })
+      .from(user)
+      .where(eq(user.id, userId));
+    actor = {
+      grants: await loadGrants(db, current.id, who.email, current.role),
+      orgId: current.id,
+      role: current.role,
+      userId,
+    };
+  }
   return { actor, organizations };
 };

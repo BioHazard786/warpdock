@@ -9,7 +9,7 @@ import { sealSecret } from "@/lib/secrets";
 
 import { NotFoundError, requirePermission } from "./actor";
 import type { Actor } from "./actor";
-import { ownedAgent } from "./agents";
+import { ownedStack } from "./agents";
 import { recordAudit } from "./audit";
 import { target } from "./stacks";
 
@@ -38,7 +38,7 @@ export const createHook = async (
 ) => {
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, mode, stack } = hookInput.parse(input);
-  const host = await ownedAgent(db, actor, agentId);
+  const host = await ownedStack(db, actor, agentId, stack);
   const secret = Buffer.from(
     crypto.getRandomValues(new Uint8Array(SECRET_BYTES))
   ).toString("base64url");
@@ -67,7 +67,7 @@ export const listHooks = async (
 ): Promise<Hook[]> => {
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, stack } = target.parse(input);
-  await ownedAgent(db, actor, agentId);
+  await ownedStack(db, actor, agentId, stack);
   const rows = await db
     .select({
       createdAt: hooks.createdAt,
@@ -90,7 +90,7 @@ export const listHooks = async (
 export const deleteHook = async (db: Db, actor: Actor, input: unknown) => {
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, id, stack } = hookIdInput.parse(input);
-  const host = await ownedAgent(db, actor, agentId);
+  const host = await ownedStack(db, actor, agentId, stack);
   const deleted = await db
     .delete(hooks)
     .where(

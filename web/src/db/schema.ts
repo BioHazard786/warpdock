@@ -2,7 +2,13 @@
 // the columns in protocol/schema.sql, so renaming anything here means updating engine/internal/store.
 // Timestamps are unix milliseconds everywhere (integer), JSON lives in text columns.
 import { sql } from "drizzle-orm";
-import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import {
+  index,
+  integer,
+  primaryKey,
+  sqliteTable,
+  text,
+} from "drizzle-orm/sqlite-core";
 
 import { organization, user } from "./auth-schema";
 
@@ -75,6 +81,38 @@ export const channels = sqliteTable(
     type: text("type").notNull(),
   },
   (t) => [index("channels_org_idx").on(t.organizationId)]
+);
+
+/**
+ * A member who sees only the stacks in `stack_grants`; without a row here, all of the workspace's.
+ * Apart from the grants, so that losing the last one (a deleted host) opens nothing.
+ *
+ * Keyed by email, lowercase, so an invitation is limited before anyone accepts it.
+ */
+export const memberLimits = sqliteTable(
+  "member_limits",
+  {
+    email: text("email").notNull(),
+    organizationId: orgId(),
+  },
+  (t) => [primaryKey({ columns: [t.organizationId, t.email] })]
+);
+
+export const stackGrants = sqliteTable(
+  "stack_grants",
+  {
+    agentId: text("agent_id")
+      .notNull()
+      .references(() => agents.id, { onDelete: "cascade" }),
+    email: text("email").notNull(),
+    organizationId: orgId(),
+    stack: text("stack").notNull(),
+  },
+  (t) => [
+    primaryKey({
+      columns: [t.organizationId, t.email, t.agentId, t.stack],
+    }),
+  ]
 );
 
 /** What happened on the hosts. Hub-owned: written there, each event once (protocol/schema.sql). */

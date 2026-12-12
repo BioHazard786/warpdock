@@ -363,3 +363,15 @@ func TestLoad(t *testing.T) {
 		t.Errorf("got %+v %v", f, err)
 	}
 }
+
+func TestElevated(t *testing.T) {
+	f, err := Parse([]byte("stacks:\n  none: {}\n  host:\n    binds: [/srv]\n  shell:\n    exec: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for stack, want := range map[string]bool{"host": true, "shell": true, "none": false, "absent": false} {
+		if got := f.Elevated(stack); got != want {
+			t.Errorf("Elevated(%q) = %v, want %v", stack, got, want)
+		}
+	}
+}

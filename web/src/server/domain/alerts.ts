@@ -1,6 +1,6 @@
 // Alerts: what happened on the hosts (events, written by the hub) and where it is sent (channels,
 // whose secrets are sealed here and opened only by the hub).
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, or } from "drizzle-orm";
 import { z } from "zod";
 
 import type { Db } from "@/db/client";
@@ -15,6 +15,14 @@ import { recordAudit } from "./audit";
 /** Newest first. Their texts can quote container output, so they need the right to read logs. */
 export const listEvents = async (db: Db, actor: Actor, limit = 200) => {
   requirePermission(actor, { stack: ["logs"] });
+  if (actor.grants?.length === 0) {
+    return [];
+  }
+  // In the query, not after it: the newest 200 of theirs, not theirs among the newest 200.
+  const theirs = actor.grants?.map((g) => {
+    const [agentId = "", stack = ""] = g.split("/");
+    return and(eq(events.agentId, agentId), eq(events.stack, stack));
+  });
   const rows = await db
     .select({
       agentId: events.agentId,
@@ -29,7 +37,7 @@ export const listEvents = async (db: Db, actor: Actor, limit = 200) => {
     })
     .from(events)
     .leftJoin(agents, eq(agents.id, events.agentId))
-    .where(eq(events.organizationId, actor.orgId))
+    .where(and(eq(events.organizationId, actor.orgId), theirs && or(...theirs)))
     .orderBy(desc(events.createdAt))
     .limit(limit);
   return rows;

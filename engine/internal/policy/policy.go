@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -51,6 +52,10 @@ type Allow struct {
 	Runtimes       []string `yaml:"runtimes"` // besides runc
 	Exec           bool     `yaml:"exec"`     // shells into containers holding any of the rights above
 }
+
+// Elevated reports whether policy.yaml gives the stack anything beyond the default: whoever may
+// deploy it gets that too.
+func (f *File) Elevated(stack string) bool { return !reflect.ValueOf(f.Stacks[stack]).IsZero() }
 
 func (f *File) ReadOnly() bool { return f.Mode == "read-only" }
 

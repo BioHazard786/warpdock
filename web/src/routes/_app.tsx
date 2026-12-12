@@ -249,12 +249,18 @@ const UserMenu = ({
 const isActive = (path: string, to: string) =>
   to === "/" ? path === "/" || path.startsWith("/stacks") : path.startsWith(to);
 
-const NavMenu = ({ role }: { role: string | undefined }) => {
+const NavMenu = ({
+  role,
+  limited,
+}: {
+  role: string | undefined;
+  limited: boolean;
+}) => {
   const path = useRouterState({ select: (s) => s.location.pathname });
   const { setOpenMobile } = useSidebar();
   return (
     <>
-      {visibleNav(role).map((g) => (
+      {visibleNav(role, limited).map((g) => (
         <SidebarGroup key={g.group}>
           <SidebarGroupLabel className="font-mono tracking-wider uppercase">
             {g.group}
@@ -305,6 +311,7 @@ const AppLayout = () => {
     return null;
   }
   const { actor, user } = session;
+  const limited = Boolean(actor?.grants);
 
   return (
     <SidebarProvider>
@@ -318,7 +325,7 @@ const AppLayout = () => {
           />
         </SidebarHeader>
         <SidebarContent>
-          <NavMenu role={actor?.role} />
+          <NavMenu limited={limited} role={actor?.role} />
         </SidebarContent>
         <SidebarFooter>
           <UserMenu onSignOut={signOut} user={user} />
@@ -330,7 +337,11 @@ const AppLayout = () => {
         <header className="bg-background/90 sticky top-0 z-10 flex h-14 shrink-0 items-center gap-2 border-b px-4 backdrop-blur print:hidden">
           <SidebarTrigger />
           <Separator className="mr-1 h-4 self-center!" orientation="vertical" />
-          <CommandMenu onSignOut={signOut} role={actor?.role} />
+          <CommandMenu
+            limited={limited}
+            onSignOut={signOut}
+            role={actor?.role}
+          />
           <div className="ml-auto flex items-center gap-1">
             <GithubLink />
             <ThemeToggle />

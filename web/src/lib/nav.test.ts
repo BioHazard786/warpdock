@@ -19,6 +19,14 @@ describe(visibleNav, () => {
     expect(labels("editor")).toContain("Alerts");
   });
 
+  it("hides the audit log from a member limited to some stacks", () => {
+    const shown = visibleNav("viewer", true).flatMap((g) =>
+      g.items.map((n): string => n.label)
+    );
+    expect(shown).not.toContain("Audit log");
+    expect(shown).toContain("Hosts");
+  });
+
   it("gives every destination its own G-sequence key", () => {
     const keys = visibleNav("owner").flatMap((g) =>
       g.items.map((n): string => n.key)

@@ -77,6 +77,16 @@ Open `https://dock.example.com/setup`, create the admin account and the first wo
 
 Only owners and admins add or remove hosts: an agent token controls a whole Docker host.
 
+### Limiting a member to some stacks
+
+On **Members**, owners and admins can set an `editor`, `viewer` or `client`, or an invitation before it is accepted, to **Only these** stacks. The role stays the same; it applies to those stacks and nothing else exists for that person: no other stacks or hosts, no containers started outside a stack, no host resources and no audit log. A stack name that does not exist yet may be granted, so they can create it.
+
+Read this before giving a limited member the right to deploy:
+
+- A stack marked **can control the host** has rights in `policy.yaml`. Whoever deploys it gets them.
+- Stacks that share a network the policy grants (a reverse proxy network, say) can reach each other over it, and can claim each other's routes with proxy labels.
+- A deploy can pull any image the host has registry credentials for.
+
 ## 4. Add a host
 
 1. On the host, write its policy (next section), or skip it for the strict default.

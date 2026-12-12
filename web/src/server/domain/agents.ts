@@ -8,7 +8,12 @@ import type { Db } from "@/db/client";
 import { agents } from "@/db/schema";
 import type { Hub } from "@/server/hub-client";
 
-import { NotFoundError, requirePermission } from "./actor";
+import {
+  NotFoundError,
+  requirePermission,
+  requireStack,
+  requireUnlimited,
+} from "./actor";
 import type { Actor } from "./actor";
 import { recordAudit } from "./audit";
 
@@ -35,7 +40,11 @@ export const listAgents = async (db: Db, actor: Actor) => {
     .where(eq(agents.organizationId, actor.orgId))
     .orderBy(asc(agents.name));
   const now = Date.now();
-  return rows.map((r) => ({
+  // A limited member sees the hosts that run something of theirs.
+  const theirs = rows.filter(
+    (r) => actor.grants?.some((g) => g.startsWith(`${r.id}/`)) ?? true
+  );
+  return theirs.map((r) => ({
     ...r,
     online:
       r.lastSeenAt !== null && now - r.lastSeenAt.getTime() < ONLINE_WINDOW_MS,
@@ -89,6 +98,7 @@ const STATS_TIMEOUT_MS = 8000;
 
 export const hostStats = async (db: Db, hub: Hub, actor: Actor, id: string) => {
   requirePermission(actor, { agent: ["read"] });
+  requireUnlimited(actor);
   await ownedAgent(db, actor, id);
   return (await hub.call(id, "host", {}, STATS_TIMEOUT_MS)) as HostStats;
 };
@@ -131,4 +141,15 @@ export const ownedAgent = async (db: Db, actor: Actor, id: string) => {
     throw new NotFoundError("Host not found.");
   }
   return row;
+};
+
+/** ownedAgent, for something about one stack on it: the member must have that stack. */
+export const ownedStack = async (
+  db: Db,
+  actor: Actor,
+  agentId: string,
+  stack: string
+) => {
+  requireStack(actor, agentId, stack);
+  return await ownedAgent(db, actor, agentId);
 };
