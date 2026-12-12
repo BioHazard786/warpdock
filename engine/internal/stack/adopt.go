@@ -81,7 +81,9 @@ func (m *Manager) Adopt(ctx context.Context, project, dir string, out io.Writer)
 		return err
 	}
 	if kept := unsnapshotted(adopted, filepath.Join(m.StacksDir, project)); len(kept) > 0 {
-		fmt.Fprintf(out, "\nNot snapshotted: %s. A rollback or undo leaves what is in these folders as it is, because they are outside the stack directory. Back them up yourself.\n", strings.Join(kept, ", "))
+		fmt.Fprintf(out, "\nOutside the stack directory: %s. A rollback or undo includes such a folder once policy.yaml grants it (below), "+
+			"no other stack uses it and the agent sees it at the same path; if the agent runs in a container, add it to its volumes (%s:%s). "+
+			"The plan lists any folder left out, and why. Back those up yourself.\n", strings.Join(kept, ", "), kept[0], kept[0])
 	}
 	// The plan checks only containers it creates; the policy must allow them all for later deploys.
 	vs, err := m.policyViolations(ctx, project)

@@ -100,6 +100,25 @@ func (g *Guard) Client(stack string) (*client.Client, error) {
 // Elevated reports whether the policy gives the stack rights beyond the default.
 func (g *Guard) Elevated(stack string) bool { return g.policy.Elevated(stack) }
 
+// SameFolders lists the host folders the agent's own container mounts writable at the same path:
+// the ones it sees as Docker does.
+func (g *Guard) SameFolders(ctx context.Context) ([]string, error) {
+	res, err := g.docker.ContainerInspect(ctx, g.Self, client.ContainerInspectOptions{})
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, m := range res.Container.Mounts {
+		if m.Type == "bind" && m.RW && m.Source == m.Destination {
+			out = append(out, m.Source)
+		}
+	}
+	return out, nil
+}
+
+// GrantedToOther reports whether the policy lets another stack bind something that overlaps path.
+func (g *Guard) GrantedToOther(stack, path string) bool { return g.policy.GrantedToOther(stack, path) }
+
 // Owners answers the policy's lookups straight from Docker.
 func (g *Guard) Owners() policy.Owners { return owners{g.docker, g.Self} }
 
@@ -379,8 +398,8 @@ func (g *Guard) archive(ctx context.Context, chk policy.Check, id, path string) 
 	return violations(chk.Stack, vs, err)
 }
 
-// ownData reports whether path is exactly where the container mounts the stack's own volume or
-// directory, with nothing else mounted below it.
+// ownData reports whether path is exactly where the container mounts the stack's own volume, its
+// own directory or a folder policy.yaml grants it, with nothing else mounted below it.
 func ownData(ctx context.Context, chk policy.Check, c container.InspectResponse, path string) bool {
 	own := false
 	for _, m := range c.Mounts {
@@ -395,7 +414,7 @@ func ownData(ctx context.Context, chk policy.Check, c container.InspectResponse,
 			owner, found, err := chk.Owners.Owner(ctx, "volume", m.Name)
 			own = err == nil && found && owner == chk.Stack
 		case "bind":
-			own = chk.InStack(m.Source)
+			own = chk.InStack(m.Source) || chk.Granted(m.Source)
 		}
 	}
 	return own
@@ -484,7 +503,7 @@ func (o owners) Binds(ctx context.Context) ([]policy.Bind, error) {
 		}
 		for _, m := range c.Mounts {
 			if m.Type == "bind" {
-				out = append(out, policy.Bind{Container: name, Source: m.Source, RW: m.RW})
+				out = append(out, policy.Bind{Container: name, Stack: c.Labels[policy.ProjectLabel], Source: m.Source, RW: m.RW})
 			}
 		}
 	}

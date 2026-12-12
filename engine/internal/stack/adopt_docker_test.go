@@ -53,8 +53,8 @@ func TestAdoptARunningProject(t *testing.T) {
 			t.Errorf("output lacks %q:\n%s", want, out.String())
 		}
 	}
-	// Snapshots cover nothing outside the stack directory, so the writable bind is named; the read-only one is not.
-	if want := "Not snapshotted: " + filepath.Join(old, "data") + ". "; !strings.Contains(out.String(), want) {
+	// The writable bind outside the stack directory is named, with what snapshots need; the read-only one is not.
+	if want := "Outside the stack directory: " + filepath.Join(old, "data") + ". "; !strings.Contains(out.String(), want) {
 		t.Errorf("output lacks %q:\n%s", want, out.String())
 	}
 	if running, _ := m.Unmanaged(ctx); len(running) != 0 && running[0].Project == "wd-app" {

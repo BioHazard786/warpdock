@@ -78,10 +78,11 @@ type Plan struct {
 }
 
 type SnapshotPlan struct {
-	Mounts    []Mount  `json:"mounts"`
-	Stop      []string `json:"stop"` // services stopped while the snapshot is taken
-	Bytes     int64    `json:"bytes"`
-	FreeBytes int64    `json:"freeBytes"`
+	Mounts    []Mount   `json:"mounts"`
+	Stop      []string  `json:"stop"` // services stopped while the snapshot is taken
+	Bytes     int64     `json:"bytes"`
+	FreeBytes int64     `json:"freeBytes"`
+	Skipped   []Skipped `json:"skipped"` // folders these services write that stay as they are
 }
 
 type DeployOptions struct {
@@ -350,13 +351,17 @@ func (m *Manager) plan(ctx context.Context, stack string, st *state, drift bool,
 			p.Recreate = slices.Sorted(maps.Keys(st.next.Services))
 		}
 	}
-	if p.Snapshot.Mounts, p.Snapshot.Stop, err = m.dataMounts(ctx, stack, st.containers, append(slices.Clone(p.Recreate), p.Remove...)); err != nil {
+	if p.Snapshot.Mounts, p.Snapshot.Stop, p.Snapshot.Skipped, err = m.dataMounts(ctx, stack, st.containers, append(slices.Clone(p.Recreate), p.Remove...)); err != nil {
 		return nil, err
 	}
 	if rs != nil && rs.Data { // what gets replaced must be in the new snapshot first
 		for _, old := range rs.mf.Mounts {
 			if !slices.ContainsFunc(p.Snapshot.Mounts, func(mt Mount) bool { return mt.Kind == old.Kind && mt.Name == old.Name }) {
-				return nil, fmt.Errorf("%s %s is not mounted by the stack now, so it cannot be snapshotted before it is replaced; restore without data", old.Kind, old.Name)
+				why := "is not mounted by the stack now"
+				if i := slices.IndexFunc(p.Snapshot.Skipped, func(s Skipped) bool { return s.Path == old.Name }); i >= 0 {
+					why = "is left out of snapshots now (" + p.Snapshot.Skipped[i].Reason + ")"
+				}
+				return nil, fmt.Errorf("%s %s %s, so it cannot be snapshotted before it is replaced; restore without data", old.Kind, old.Name, why)
 			}
 		}
 	}
@@ -381,7 +386,7 @@ func (m *Manager) plan(ctx context.Context, stack string, st *state, drift bool,
 	p.Hash = hex.EncodeToString(h.Sum(nil))
 	// Empty lists, not null, for the web app.
 	p.Changes, p.Recreate, p.Remove, p.Violations = orEmpty(p.Changes), orEmpty(p.Recreate), orEmpty(p.Remove), orEmpty(p.Violations)
-	p.Snapshot.Mounts, p.Snapshot.Stop = orEmpty(p.Snapshot.Mounts), orEmpty(p.Snapshot.Stop)
+	p.Snapshot.Mounts, p.Snapshot.Stop, p.Snapshot.Skipped = orEmpty(p.Snapshot.Mounts), orEmpty(p.Snapshot.Stop), orEmpty(p.Snapshot.Skipped)
 	return p, nil
 }
 
@@ -933,8 +938,13 @@ func (m *Manager) restoreData(ctx context.Context, c *client.Client, svc api.Com
 				return err
 			}
 		case "bind":
-			rel, _ := filepath.Rel(root.Name(), mt.Name)
-			var err error
+			rel, err := filepath.Rel(root.Name(), mt.Name)
+			if err != nil || !filepath.IsLocal(rel) { // a folder outside the stack directory
+				if restored[i], err = m.emptyOutside(ctx, p.Name, mt.Name, archive(dir, i), j); err != nil {
+					return fmt.Errorf("restoring %s: %w", mt.Name, err)
+				}
+				continue
+			}
 			if restored[i], err = restoreFile(root, rel, archive(dir, i)); err != nil {
 				return fmt.Errorf("restoring %s: %w", mt.Name, err)
 			}
@@ -960,6 +970,23 @@ func (m *Manager) restoreData(ctx context.Context, c *client.Client, svc api.Com
 	return svc.Start(ctx, p.Name, api.StartOptions{Project: p})
 }
 
+// emptyOutside makes way for the snapshot of a folder outside the stack directory. If the folder is
+// no longer this stack's alone, it is left as it is (true: nothing is to be copied into it).
+func (m *Manager) emptyOutside(ctx context.Context, stack, src, file string, j *journal) (bool, error) {
+	o, err := m.outsideOf(ctx, stack)
+	if err != nil {
+		return false, err
+	}
+	if why := o.skip(src); why != "" {
+		j.prog.Errorf("%s is left as it is: %s", src, why)
+		return true, nil
+	}
+	if err := readable(file); err != nil {
+		return false, fmt.Errorf("its snapshot cannot be read, so it is left as it is: %w", err)
+	}
+	return false, emptyDir(src)
+}
+
 // keepFailed saves the data the failed version left: volumes as archives in the snapshot,
 // bind directories renamed to a hidden sibling, .<name>.failed-<deploy> (a rename in place needs
 // no write access to the directory itself, which a container often owns).
@@ -969,7 +996,11 @@ func (m *Manager) keepFailed(ctx context.Context, c *client.Client, root *os.Roo
 		return err
 	}
 	for i, mt := range j.Mounts {
-		switch mt.Kind {
+		kind := mt.Kind
+		if rel, err := filepath.Rel(root.Name(), mt.Name); kind == "bind" && (err != nil || !filepath.IsLocal(rel)) {
+			kind = "volume" // cannot be renamed aside from here: kept as an archive, like a volume
+		}
+		switch kind {
 		case "volume":
 			file := filepath.Join(failed, strconv.Itoa(i)+".tar")
 			if _, err := os.Stat(file); err == nil {
@@ -977,7 +1008,7 @@ func (m *Manager) keepFailed(ctx context.Context, c *client.Client, root *os.Roo
 			}
 			if id := mounting(cs, mt); id != "" {
 				if err := copyMount(ctx, c, id, mt.Destination, file); err != nil {
-					m.log().Warn("could not keep the failed version's data", "volume", mt.Name, "error", err)
+					m.log().Warn("could not keep the failed version's data", mt.Kind, mt.Name, "error", err)
 				}
 			}
 		case "bind":

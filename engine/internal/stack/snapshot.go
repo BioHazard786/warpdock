@@ -19,9 +19,10 @@ import (
 	"github.com/moby/moby/client"
 )
 
-// Mount is data a deploy snapshots: one of the stack's own volumes, or a directory inside the
-// stack bound into a container. Data elsewhere (another stack's volume, a host path allowed by
-// policy.yaml, an anonymous volume) is never restored automatically.
+// Mount is data a deploy snapshots: one of the stack's own volumes, a directory inside the
+// stack bound into a container, or a folder elsewhere that is this stack's alone (outside.go).
+// Data elsewhere (another stack's volume, a shared folder, an anonymous volume) is never restored
+// automatically.
 //
 // Data is copied through Docker's archive API from stopped containers, so ownership survives
 // and the agent needs no access to Docker's volume directory.
@@ -34,10 +35,12 @@ type Mount struct {
 
 // dataMounts picks the data that changing services could alter, and every service that has to
 // stop while it is copied (anything else mounting the same data writes to it too).
-func (m *Manager) dataMounts(ctx context.Context, stack string, cs []container.Summary, services []string) ([]Mount, []string, error) {
+func (m *Manager) dataMounts(ctx context.Context, stack string, cs []container.Summary, services []string) ([]Mount, []string, []Skipped, error) {
 	stackDir := filepath.Join(m.StacksDir, stack)
 	owners := m.Guard.Owners()
 	var out []Mount
+	var skipped []Skipped
+	var rules *outside // gathered at the first folder outside the stack directory
 	picked := map[string]bool{}
 	for _, c := range cs {
 		if !slices.Contains(services, c.Labels[api.ServiceLabel]) {
@@ -52,7 +55,7 @@ func (m *Manager) dataMounts(ctx context.Context, stack string, cs []container.S
 			case "volume":
 				owner, _, err := owners.Owner(ctx, "volume", mp.Name)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				if owner != stack {
 					continue
@@ -60,8 +63,23 @@ func (m *Manager) dataMounts(ctx context.Context, stack string, cs []container.S
 				mt.Kind, mt.Name = "volume", mp.Name
 			case "bind":
 				rel, err := filepath.Rel(stackDir, mp.Source)
-				if err != nil || rel == "." || !filepath.IsLocal(rel) {
+				if rel == "." {
 					continue // the stack directory itself holds the compose files; those are restored separately
+				}
+				if err != nil || !filepath.IsLocal(rel) {
+					if rules == nil {
+						o, err := m.outsideOf(ctx, stack)
+						if err != nil {
+							return nil, nil, nil, err
+						}
+						rules = &o
+					}
+					if why := rules.skip(mp.Source); why != "" {
+						if s := (Skipped{mp.Source, why}); !slices.Contains(skipped, s) {
+							skipped = append(skipped, s)
+						}
+						continue
+					}
 				}
 				mt.Kind, mt.Name = "bind", mp.Source
 			default:
@@ -82,7 +100,7 @@ func (m *Manager) dataMounts(ctx context.Context, stack string, cs []container.S
 		}
 	}
 	slices.Sort(stop)
-	return out, stop, nil
+	return out, stop, skipped, nil
 }
 
 func stopServices(ctx context.Context, c *client.Client, cs []container.Summary, services []string) error {

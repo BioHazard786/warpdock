@@ -365,11 +365,11 @@ func TestLoad(t *testing.T) {
 }
 
 func TestElevated(t *testing.T) {
-	f, err := Parse([]byte("stacks:\n  none: {}\n  host:\n    binds: [/srv]\n  shell:\n    exec: true\n"))
+	f, err := Parse([]byte("stacks:\n  none: {}\n  host:\n    binds: [/srv]\n  shell:\n    exec: true\n  skips:\n    skip_snapshot: [/srv]\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for stack, want := range map[string]bool{"host": true, "shell": true, "none": false, "absent": false} {
+	for stack, want := range map[string]bool{"host": true, "shell": true, "none": false, "skips": false, "absent": false} {
 		if got := f.Elevated(stack); got != want {
 			t.Errorf("Elevated(%q) = %v, want %v", stack, got, want)
 		}

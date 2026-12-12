@@ -62,6 +62,8 @@ export interface Plan {
     bytes: number;
     freeBytes: number;
     mounts: { destination: string; kind: string; name: string }[] | null;
+    /** Folders the stack writes that stay as they are; older agents do not say. */
+    skipped?: { path: string; reason: string }[];
     stop: string[] | null;
   };
   stack: string;

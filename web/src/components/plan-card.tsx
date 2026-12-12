@@ -167,9 +167,11 @@ export const PlanCard = ({
   plan: Plan;
   skipSnapshot: boolean;
 }) => {
-  const { mounts, stop, bytes, freeBytes } = plan.snapshot;
+  const { mounts, skipped, stop, bytes, freeBytes } = plan.snapshot;
   const isBlocked = Boolean(plan.violations?.length);
-  const hasFacts = [plan.recreate, plan.remove, mounts].some((l) => l?.length);
+  const hasFacts = [plan.recreate, plan.remove, mounts, skipped].some(
+    (l) => l?.length
+  );
   return (
     <Card>
       <CardHeader>
@@ -199,6 +201,21 @@ export const PlanCard = ({
                 <span className="text-muted-foreground">
                   ({formatBytes(freeBytes)} free)
                 </span>
+              </Fact>
+            ) : null}
+            {skipped?.length ? (
+              <Fact label="Not snapshotted">
+                <ul className="flex flex-col gap-1">
+                  {skipped.map((s) => (
+                    <li key={s.path}>
+                      <span className="font-mono break-all">{s.path}</span>
+                      <span className="text-muted-foreground">
+                        {" "}
+                        stays as it is: {s.reason}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
               </Fact>
             ) : null}
             {mounts?.length && stop?.length ? (

@@ -17,7 +17,7 @@ Whoever controls `docker.sock` controls the host. Most Docker panels hold the so
 
 ### What a compromised panel can do
 
-With full control of web and the hub, an attacker can do what an editor can, on every connected host, **within each host's policy**: deploy, change or take down stacks, turn on auto-update, undo deploys (putting a stack's data back to an older snapshot; what it replaces is snapshotted first, on the host), read their files (including `.env`), link them to a Git repository of its choosing (the same as deploying files it wrote), read logs, and open shells into containers the policy doesn't single out.
+With full control of web and the hub, an attacker can do what an editor can, on every connected host, **within each host's policy**: deploy, change or take down stacks, turn on auto-update, undo deploys (putting a stack's data back to an older snapshot, including folders outside the stack directory that the policy grants to that stack alone; what it replaces is snapshotted first, on the host), read their files (including `.env`), link them to a Git repository of its choosing (the same as deploying files it wrote), read logs, and open shells into containers the policy doesn't single out.
 
 ### What it cannot do
 
@@ -28,7 +28,7 @@ Every Docker request the agent makes, including those from the Compose library, 
 - bind mounts outside the stack's own directory, including through symlinks or the `local` volume driver's options (bind, disks, overlay, proc; only tmpfs, NFS and CIFS volumes may be mounted),
 - volumes and networks that belong to another stack, and non-bridge network drivers,
 - touching containers, volumes or networks of another stack, or of no stack,
-- shells into containers that hold rights the policy granted (`exec: true` lifts that), and copying files in or out of them other than the stack's own volumes and directories (snapshots need those),
+- shells into containers that hold rights the policy granted (`exec: true` lifts that), and copying files in or out of them other than the stack's own volumes and directories and the folders the policy grants it (snapshots need those),
 - building images or importing them from a tarball (only pulls by name),
 - tagging an image, except pointing a tag back at an image of the same repository when no other stack's container uses that tag, and deleting images other than by ID without `force` (so never one a container uses),
 - changing the stack the agent itself runs in.

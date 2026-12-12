@@ -143,7 +143,7 @@ stacks:
     exec: false                   # shells into containers holding these rights stay refused
 ```
 
-Keys: `binds`, `volumes`, `networks`, `network_drivers`, `privileged`, `cap_add`, `devices`, `gpus`, `host_namespaces`, `security_opt`, `runtimes`, `exec`. An unknown key is an error, so a typo never weakens the policy. Restart the agent after editing.
+Keys: `binds`, `volumes`, `networks`, `network_drivers`, `privileged`, `cap_add`, `devices`, `gpus`, `host_namespaces`, `security_opt`, `runtimes`, `exec`, `skip_snapshot` (folders granted in `binds` that snapshots leave alone, a media library say). An unknown key is an error, so a typo never weakens the policy. Restart the agent after editing.
 
 A plan that breaks the policy lists each problem and the line that would allow it, and **Deploy** stays disabled.
 
@@ -152,7 +152,7 @@ A plan that breaks the policy lists each problem and the line that would allow i
 On a stack, edit `compose.yaml` and any other file (`.env` included), then **Plan**. The plan shows what changes, which containers get recreated, what breaks the policy, and how much data gets snapshotted. **Deploy** then:
 
 1. writes a journal on the host,
-2. snapshots the stack's volumes and the bind directories inside its own folder (a bind mount of a path elsewhere on the host is never snapshotted or restored),
+2. snapshots the stack's volumes, the bind directories inside its own folder, and [granted folders elsewhere](#data-outside-the-stack-directory),
 3. writes the files and runs Compose,
 4. watches the new containers for the health window,
 5. on any failure, puts back the old files, images and data.
@@ -197,6 +197,17 @@ An image no registry can answer for (one built on the host, say) is reported on 
 Private registries: log in on the host (`docker login`) and add `-v /root/.docker/config.json:/root/.docker/config.json:ro` to the agent's command.
 
 Every deploy is recorded on the host, in `WARPDOCK_DATA_DIR`: what changed, who ran it, how it ended, its output, and the stack's files from before it. The newest three of each stack also keep their data snapshot and what a rolled-back version left behind: its volumes as archives there, its bind directories renamed to `.<name>.failed-<deploy>` next to the original (and those an undo replaced, to `.<name>.replaced-<deploy>`). Older deploys lose their data; after twenty, the record goes too.
+
+#### Data outside the stack directory
+
+A writable folder elsewhere on the host, `/srv/app/data:/data` say, is snapshotted and restored only if all of these hold:
+
+- `policy.yaml` lists it (or a folder above it) in the stack's `binds`, and not in `skip_snapshot`,
+- no other stack or container mounts it, or anything above or below it, and no other stack is granted it,
+- the agent sees it at the same path. The binary always does; the agent container needs it in its volumes: `-v /srv/app/data:/srv/app/data`,
+- it is a folder (not a single file or a symlink), and not a system folder such as `/etc`, `/var` or `/home`, the stacks root or the agent's data directory.
+
+The plan lists each folder that is left out, and why. Restoring one **empties it** and copies the snapshot back, after reading the snapshot through. Every deploy that recreates its container copies it, so a large folder costs disk and downtime; `skip_snapshot` turns that off.
 
 `compose.yaml` is read like the `docker compose` CLI does: `COMPOSE_PROFILES` in `.env` and `compose.override.yaml` included. `include` works for files directly in the stack directory (`include: [db.yaml]`); a service, volume or network declared in two of them is an error. Refused: includes from subdirectories or elsewhere, `build`, `extends` from another file and `label_file`.
 

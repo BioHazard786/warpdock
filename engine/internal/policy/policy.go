@@ -49,13 +49,39 @@ type Allow struct {
 	GPUs           bool     `yaml:"gpus"`
 	HostNamespaces []string `yaml:"host_namespaces"` // network, pid, ipc, uts, userns, cgroup
 	SecurityOpt    []string `yaml:"security_opt"`
-	Runtimes       []string `yaml:"runtimes"` // besides runc
-	Exec           bool     `yaml:"exec"`     // shells into containers holding any of the rights above
+	Runtimes       []string `yaml:"runtimes"`      // besides runc
+	Exec           bool     `yaml:"exec"`          // shells into containers holding any of the rights above
+	SkipSnapshot   []string `yaml:"skip_snapshot"` // granted folders (and everything below) snapshots leave alone
 }
 
 // Elevated reports whether policy.yaml gives the stack anything beyond the default: whoever may
 // deploy it gets that too.
-func (f *File) Elevated(stack string) bool { return !reflect.ValueOf(f.Stacks[stack]).IsZero() }
+func (f *File) Elevated(stack string) bool {
+	a := f.Stacks[stack]
+	a.SkipSnapshot = nil // takes nothing away from the host
+	return !reflect.ValueOf(a).IsZero()
+}
+
+// GrantedToOther reports whether another stack's binds overlap path.
+func (f *File) GrantedToOther(stack, path string) bool {
+	for name, a := range f.Stacks {
+		if name != stack && slices.ContainsFunc(a.Binds, func(b string) bool { return Overlap(b, path) }) {
+			return true
+		}
+	}
+	return false
+}
+
+// Granted reports whether the stack may bind path.
+func (c Check) Granted(path string) bool {
+	return slices.ContainsFunc(c.Allow.Binds, func(a string) bool { return within(a, filepath.Clean(path)) })
+}
+
+// Within reports whether p is dir or below it.
+func Within(dir, p string) bool { return within(dir, p) }
+
+// Overlap reports whether one path is the other or holds it.
+func Overlap(a, b string) bool { return within(a, b) || within(b, a) }
 
 func (f *File) ReadOnly() bool { return f.Mode == "read-only" }
 
@@ -78,9 +104,11 @@ func Parse(b []byte) (*File, error) {
 		if !StackName.MatchString(name) {
 			return nil, fmt.Errorf("policy: %q is not a stack name", name)
 		}
-		for _, b := range a.Binds {
-			if !filepath.IsAbs(b) || filepath.Clean(b) != b {
-				return nil, fmt.Errorf("policy: stacks.%s.binds: %q must be a clean absolute path", name, b)
+		for key, paths := range map[string][]string{"binds": a.Binds, "skip_snapshot": a.SkipSnapshot} {
+			for _, b := range paths {
+				if !filepath.IsAbs(b) || filepath.Clean(b) != b {
+					return nil, fmt.Errorf("policy: stacks.%s.%s: %q must be a clean absolute path", name, key, b)
+				}
 			}
 		}
 	}
@@ -117,8 +145,8 @@ func (v Violation) Error() string { return v.Rule + ": " + v.Detail }
 
 // Bind is a bind mount of an existing container.
 type Bind struct {
-	Container, Source string
-	RW                bool
+	Container, Stack, Source string
+	RW                       bool
 }
 
 // Owners answers questions about what already exists in Docker.

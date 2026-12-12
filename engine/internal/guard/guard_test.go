@@ -404,7 +404,7 @@ func TestExec(t *testing.T) {
 
 // Snapshots copy a stack's own data even where shells are refused, and nothing else.
 func TestArchiveOfOwnDataWithGrantedRights(t *testing.T) {
-	g, f, dir := setup(t, "stacks:\n  app:\n    privileged: true\n")
+	g, f, dir := setup(t, "stacks:\n  app:\n    privileged: true\n    binds: [/srv/app]\n")
 	c := f.inspect["app-priv-1"]
 	c.Mounts = []container.MountPoint{
 		{Type: "volume", Name: "app_data", Destination: "/data"},
@@ -413,10 +413,11 @@ func TestArchiveOfOwnDataWithGrantedRights(t *testing.T) {
 		{Type: "bind", Source: "/etc", Destination: "/host"},
 		{Type: "volume", Name: "app_data", Destination: "/outer"},
 		{Type: "bind", Source: "/etc", Destination: "/outer/host"},
+		{Type: "bind", Source: "/srv/app/data", Destination: "/granted"},
 	}
 	f.inspect["app-priv-1"] = c
 	for path, want := range map[string]int{
-		"/data": 200, "/conf": 200, "/foreign": 403, "/host": 403, "/outer": 403, "/": 403, "/data/..": 403, "/data/x": 403,
+		"/data": 200, "/conf": 200, "/granted": 200, "/foreign": 403, "/host": 403, "/outer": 403, "/": 403, "/data/..": 403, "/data/x": 403,
 	} {
 		for _, method := range []string{"GET", "PUT"} {
 			if code, body := raw(g, "app", method, "/v1.57/containers/app-priv-1/archive?path="+path, ""); code != want {
