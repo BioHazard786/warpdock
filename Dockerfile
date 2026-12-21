@@ -28,8 +28,10 @@ COPY --from=web-build /src/web/.output ./.output
 COPY --from=web-build --chown=bun:bun /data /data
 # bun is uid 1000, same as the hub, so both can write the shared SQLite file.
 USER bun
+ARG VERSION=dev
 ENV NODE_ENV=production \
     PORT=3000 \
+    WARPDOCK_BUILD_VERSION=$VERSION \
     WARPDOCK_DB_PATH=/data/warpdock.db \
     MIGRATIONS_DIR=/app/drizzle
 VOLUME /data

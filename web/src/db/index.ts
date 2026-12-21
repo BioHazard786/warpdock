@@ -2,9 +2,8 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 
-import { migrate } from "drizzle-orm/bun-sqlite/migrator";
-
 import { createDb } from "./client";
+import { migrateOrRefuse } from "./migrate";
 
 const file = process.env.WARPDOCK_DB_PATH || "./data/warpdock.db";
 mkdirSync(path.dirname(file), { recursive: true });
@@ -16,7 +15,8 @@ sqlite.run("PRAGMA foreign_keys = ON");
 
 export const db = createDb(sqlite);
 
-migrate(db, {
-  migrationsFolder:
-    process.env.MIGRATIONS_DIR ?? path.join(process.cwd(), "drizzle"),
-});
+migrateOrRefuse(
+  db,
+  sqlite,
+  process.env.MIGRATIONS_DIR ?? path.join(process.cwd(), "drizzle")
+);

@@ -1,4 +1,4 @@
-.PHONY: test test-web test-engine test-docker lint build up dev-web dev-hub dev-agent
+.PHONY: test test-web test-engine test-docker test-upgrade review lint build up dev-web dev-hub dev-agent
 
 test: test-engine test-web
 
@@ -9,6 +9,19 @@ test-engine:
 # throwaway containers and a local registry (~20 min).
 test-docker:
 	cd engine && go test -tags docker -timeout 40m ./...
+
+# Older releases' state (engine/testdata/upgrade, web/src/test/upgrade) against this code.
+test-upgrade:
+	cd engine && go test -count=1 -run 'TestUpgrade|TestCheckFormat' ./internal/stack/
+	cd web && bun run test src/db src/test
+
+# Everything a reviewer needs to start from a known state; output goes to review/.
+review:
+	mkdir -p review
+	cd engine && go vet ./... && go test -race -count=1 ./... 2>&1 | tee ../review/go-test.txt
+	cd engine && go test -tags docker -count=1 -run TestEscapeCorpus ./internal/stack/ 2>&1 | tee ../review/escape-corpus.txt
+	cd engine && go run golang.org/x/vuln/cmd/govulncheck@latest ./... 2>&1 | tee ../review/govulncheck.txt
+	cd web && bun audit 2>&1 | tee ../review/bun-audit.txt
 
 test-web:
 	cd web && bun run test && bunx tsc --noEmit

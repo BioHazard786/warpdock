@@ -444,3 +444,24 @@ func TestTimeoutRedacted(t *testing.T) {
 		}
 	}
 }
+
+// An agent's version is reported against the hub's and never refused for it.
+func TestAgentCompat(t *testing.T) {
+	h, srv, _ := setup(t)
+	h.Version = "v0.6.0"
+	for _, c := range []struct{ token, version, want string }{
+		{"wda_one", "v0.4.0", `"compat":"behind"`},
+		{"wda_two", "v0.6.1", `"compat":"ok"`},
+	} {
+		ws, _, err := websocket.Dial(context.Background(), wsURL(srv, "/agent/ws"), &websocket.DialOptions{HTTPHeader: bearer(c.token)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ws.CloseNow() })
+		wsjson.Write(context.Background(), ws, proto.Frame{Type: "hello", Hello: &proto.Hello{Version: c.version, Hostname: "box-" + c.token}})
+		waitFor(t, func() bool {
+			_, body := internal(t, srv, "GET", "/internal/agents", "")
+			return strings.Contains(body, "box-"+c.token+`"`) && strings.Contains(body, c.want)
+		})
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -44,5 +45,18 @@ func TestCheckSchema(t *testing.T) {
 	defer s.DB.Close()
 	if err := s.CheckSchema(context.Background()); err == nil {
 		t.Error("an empty database passed")
+	}
+}
+
+func TestCheckSchemaNamesTheMissingTable(t *testing.T) {
+	s := Test(t) // protocol/schema.sql applied
+	if err := s.CheckSchema(context.Background()); err != nil {
+		t.Fatalf("a complete schema failed: %v", err)
+	}
+	if _, err := s.DB.Exec("ALTER TABLE hooks DROP COLUMN last_used_at"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CheckSchema(context.Background()); err == nil || !strings.Contains(err.Error(), "table hooks") {
+		t.Errorf("a missing column passed or was not named: %v", err)
 	}
 }

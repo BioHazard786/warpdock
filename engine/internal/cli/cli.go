@@ -21,6 +21,8 @@ import (
 	"text/tabwriter"
 	"time"
 	"unicode/utf8"
+
+	"github.com/BioHazard786/warpdock/engine/internal/proto"
 )
 
 // The agent's stack.Hidden, not imported: that package brings all of Compose with it.
@@ -75,6 +77,9 @@ func run(ctx context.Context, args []string, getenv func(string) string, out, er
 	c, err := newClient(getenv)
 	if err != nil {
 		return err
+	}
+	if command != "mcp" { // the MCP server's stderr is its host's log, not a person's
+		c.warn = errw
 	}
 	switch command {
 	case "mcp":
@@ -138,6 +143,23 @@ func run(ctx context.Context, args []string, getenv func(string) string, out, er
 type client struct {
 	base, key string
 	http      *http.Client
+	warn      io.Writer // where the version notice goes; nil: nowhere
+	noted     bool
+}
+
+// noteVersion says once, on stderr, when this CLI is newer than the panel or more than a minor
+// release older. It only informs: the API is the same protocol v1 either way.
+func (c *client) noteVersion(panel string) {
+	if c.noted || c.warn == nil || panel == "" {
+		return
+	}
+	c.noted = true
+	switch proto.Compat(proto.Version, panel) {
+	case proto.CompatBehind:
+		fmt.Fprintf(c.warn, "warpdock %s is older than the panel (%s): update the CLI.\n", proto.Version, panel)
+	case proto.CompatAhead:
+		fmt.Fprintf(c.warn, "warpdock %s is newer than the panel (%s): update the panel first.\n", proto.Version, panel)
+	}
 }
 
 func newClient(getenv func(string) string) (*client, error) {
@@ -192,6 +214,7 @@ func (c *client) call(ctx context.Context, method, at string, in, out any) error
 		return err
 	}
 	defer res.Body.Close()
+	c.noteVersion(res.Header.Get("X-Warpdock-Version"))
 	b, err := io.ReadAll(io.LimitReader(res.Body, 32<<20))
 	if err != nil {
 		return err

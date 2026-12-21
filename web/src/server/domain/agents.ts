@@ -6,6 +6,7 @@ import { z } from "zod";
 import { organization } from "@/db/auth-schema";
 import type { Db } from "@/db/client";
 import { agents } from "@/db/schema";
+import type { Compat } from "@/lib/agent-version";
 import type { Hub } from "@/server/hub-client";
 
 import {
@@ -79,6 +80,8 @@ export const deleteAgent = async (db: Db, actor: Actor, id: string) => {
 /** What the machine is and how busy it is. Mirrors the agent's `host` method (protocol §3). */
 export interface HostStats {
   arch: string;
+  /** The agent's version against the panel's; the hub's verdict, not part of the agent's reply. */
+  compat?: Compat;
   cpuPercent: number;
   cpus: number;
   diskTotal: number;
@@ -100,7 +103,11 @@ export const hostStats = async (db: Db, hub: Hub, actor: Actor, id: string) => {
   requirePermission(actor, { agent: ["read"] });
   requireUnlimited(actor);
   await ownedAgent(db, actor, id);
-  return (await hub.call(id, "host", {}, STATS_TIMEOUT_MS)) as HostStats;
+  const [stats, compat] = await Promise.all([
+    hub.call(id, "host", {}, STATS_TIMEOUT_MS) as Promise<HostStats>,
+    hub.compat(id),
+  ]);
+  return { ...stats, compat };
 };
 
 /**

@@ -24,11 +24,21 @@ func Open(path string) (*Store, error) {
 	return &Store{DB: db}, nil
 }
 
-// CheckSchema fails until the web app has created the tables the hub needs.
+// hubColumns is what the hub reads and writes of each table (protocol/schema.sql). A database the
+// web app has not migrated yet, or has migrated differently, fails at start naming the table.
+var hubColumns = []struct{ table, columns string }{
+	{"agents", "id, organization_id, name, token_hash, created_at, last_seen_at"},
+	{"channels", "id, organization_id, name, type, config, secret, created_at"},
+	{"events", "id, organization_id, agent_id, kind, stack, container, deploy, text, created_at"},
+	{"hooks", "id, organization_id, agent_id, stack, mode, secret, created_at, last_used_at"},
+}
+
+// CheckSchema fails until the web app has created the tables and columns the hub needs.
 func (s *Store) CheckSchema(ctx context.Context) error {
-	_, err := s.DB.ExecContext(ctx, `SELECT id, organization_id, name, token_hash, created_at, last_seen_at FROM agents LIMIT 0`)
-	if err != nil {
-		return fmt.Errorf("the database has no agents table yet (start the web app first): %w", err)
+	for _, t := range hubColumns {
+		if _, err := s.DB.ExecContext(ctx, "SELECT "+t.columns+" FROM "+t.table+" LIMIT 0"); err != nil {
+			return fmt.Errorf("the database is not ready for this hub: table %s (start the web app of the same release first, so it migrates): %w", t.table, err)
+		}
 	}
 	return nil
 }

@@ -71,6 +71,7 @@ const fakeHub = (offline: string[] = []) => {
         stacks: [{ containers: [], managed: true, name: "web" }],
       };
     },
+    compat: async () => "ok",
     ticket: async (agentId, method, params) => {
       calls.push({ agentId, method, params });
       return "t1";

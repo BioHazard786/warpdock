@@ -5,9 +5,9 @@
 
 - **Languages:** javascript (primary), , contract, css, dockerfile, gitignore, go, image, js, json, makefile, markdown, sql, ts, tsx, typescript, yaml
 - **Entry points:** `engine/cmd/warpdock-agent/main.go`, `engine/cmd/warpdock-hub/main.go`
-- **Most-referenced symbols:** `push` (518 usages), `freeze` (469 usages), `from` (460 usages), `map` (403 usages), `string` (232 usages), `slice` (227 usages), `string` (216 usages), `current` (215 usages), `includes` (212 usages), `isArray` (191 usages)
-- **Graph size:** 15269 nodes, 72141 edges
-- **Breakdown:** 134 builtins, 79 closures, 12 columns, 6 config_keys, 19 constants, 88 contracts, 400 docs, 198 fields, 373 files, 6284 functions, 8 generic_params, 23 images, 956 imports, 24 interfaces, 1574 locals, 112 methods, 58 modules, 592 params, 59 strings, 2 todos, 78 types, 4190 variables
+- **Most-referenced symbols:** `string` (585 usages), `from` (502 usages), `push` (494 usages), `freeze` (469 usages), `slice` (376 usages), `push` (286 usages), `createElement` (262 usages), `map` (259 usages), `isArray` (257 usages), `forEach` (253 usages)
+- **Graph size:** 23952 nodes, 120232 edges
+- **Breakdown:** 150 builtins, 180 closures, 34 columns, 6 config_keys, 47 constants, 95 contracts, 418 docs, 433 fields, 491 files, 8575 functions, 12 generic_params, 23 images, 1652 imports, 48 interfaces, 3685 locals, 268 methods, 104 modules, 1391 params, 139 strings, 3 todos, 136 types, 6062 variables
 
 ## MANDATORY: Use Gortex MCP tools instead of Read/Grep/Glob
 

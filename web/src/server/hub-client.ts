@@ -1,5 +1,7 @@
 // The web app's only door to agents: the hub's internal API (protocol/PROTOCOL.md §4).
 // Callers check the user's permissions and the agent's organization first.
+import type { Compat } from "@/lib/agent-version";
+
 import { hubUrl, internalKey } from "./env";
 
 /** The hub or agent refused; `status` is the hub's HTTP status (502 refused, 503 offline, 504 timeout). */
@@ -63,6 +65,8 @@ export interface Hub {
     method: "logs" | "exec" | "deploy" | "stats",
     params: object
   ) => Promise<string>;
+  /** How the connected agent's version stands against the hub's; "unknown" when it cannot be told. */
+  compat: (agentId: string) => Promise<Compat>;
 }
 
 export const hub: Hub = {
@@ -81,6 +85,16 @@ export const hub: Hub = {
       TICKET_TIMEOUT_MS
     );
     return res.ticket;
+  },
+  compat: async (agentId) => {
+    const res = await fetch(`${hubUrl()}/internal/agents`, {
+      headers: { Authorization: `Bearer ${internalKey()}` },
+      signal: AbortSignal.timeout(TICKET_TIMEOUT_MS),
+    }).catch(() => null);
+    const json = (await res?.json().catch(() => null)) as {
+      agents?: { compat: Compat; id: string }[];
+    } | null;
+    return json?.agents?.find((a) => a.id === agentId)?.compat ?? "unknown";
   },
 };
 

@@ -5,6 +5,7 @@ import { z, ZodError } from "zod";
 import type { Db } from "@/db/client";
 import { KEY_SCOPES } from "@/db/schema";
 import type { KeyScope } from "@/db/schema";
+import { methodMissing } from "@/lib/agent-version";
 import { ForbiddenError, NotFoundError } from "@/server/domain/actor";
 import type { Actor } from "@/server/domain/actor";
 import { keyActor } from "@/server/domain/api-keys";
@@ -21,6 +22,7 @@ import {
   stackFiles,
   stackHistory,
 } from "@/server/domain/stacks";
+import { panelVersion } from "@/server/env";
 import { HubError } from "@/server/hub-client";
 import type { Hub } from "@/server/hub-client";
 
@@ -114,7 +116,13 @@ const matchPath = (pattern: string, path: string[]) => {
 };
 
 const reply = (status: number, body: unknown) =>
-  Response.json(body, { headers: { "Cache-Control": "no-store" }, status });
+  Response.json(body, {
+    headers: {
+      "Cache-Control": "no-store",
+      "X-Warpdock-Version": panelVersion(),
+    },
+    status,
+  });
 
 const failure = (error: unknown) => {
   if (error instanceof ForbiddenError) {
@@ -137,7 +145,7 @@ const failure = (error: unknown) => {
     return reply(400, { error: "The path is not valid URL encoding." });
   }
   if (error instanceof HubError) {
-    return error.message.startsWith("unknown method")
+    return methodMissing(error)
       ? reply(501, {
           error: "This host's agent is older than API keys. Update it.",
         })

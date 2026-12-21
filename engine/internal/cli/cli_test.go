@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/BioHazard786/warpdock/engine/internal/proto"
+
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/BioHazard786/warpdock/engine/internal/stack"
@@ -21,6 +23,7 @@ type request struct{ method, path, body string }
 
 // panel is a fake of the panel's API: answers by "METHOD path" and records what was asked.
 type panel struct {
+	version string // what the panel says it is, in X-Warpdock-Version
 	answers map[string]string
 	got     []request
 	url     string
@@ -29,6 +32,9 @@ type panel struct {
 func newPanel(t *testing.T, answers map[string]string) *panel {
 	p := &panel{answers: answers}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p.version != "" {
+			w.Header().Set("X-Warpdock-Version", p.version)
+		}
 		if r.Header.Get("Authorization") != "Bearer wdk_test" {
 			http.Error(w, `{"error":"no key"}`, 401)
 			return
@@ -290,5 +296,31 @@ func TestMCP(t *testing.T) {
 	}
 	if failed, text := propose("services: {}"); failed || !strings.Contains(text, "p1") {
 		t.Fatalf("propose: %s", text)
+	}
+}
+
+// A CLI newer than the panel, or more than a minor release older, says so once and still does the work.
+func TestVersionNotice(t *testing.T) {
+	old := proto.Version
+	proto.Version = "v0.6.0"
+	t.Cleanup(func() { proto.Version = old })
+	for _, c := range []struct{ panel, says string }{
+		{"v0.9.0", "older than the panel (v0.9.0)"},
+		{"v0.2.0", "newer than the panel (v0.2.0)"},
+		{"v0.6.1", ""},
+		{"v0.5.0", "newer than the panel (v0.5.0)"},
+		{"v0.7.0", ""},
+		{"", ""},
+		{"dev", ""},
+	} {
+		p := newPanel(t, nil)
+		p.version = c.panel
+		code, out := p.run("stacks")
+		if code != 0 || !strings.Contains(out, "prod") {
+			t.Fatalf("panel %q: code %d, output:\n%s", c.panel, code, out)
+		}
+		if got := strings.Count(out, "warpdock v0.6.0 is"); (c.says == "") != (got == 0) || got > 1 || !strings.Contains(out, c.says) {
+			t.Errorf("panel %q: notice %d times, want %q in:\n%s", c.panel, got, c.says, out)
+		}
 	}
 }

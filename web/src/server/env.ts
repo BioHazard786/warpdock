@@ -9,6 +9,9 @@ const required = (name: string): string => {
 
 export const internalKey = () => required("WARPDOCK_INTERNAL_KEY");
 /** Optional: guards the first sign-up on /setup. */
+/** The release this panel was built from ("dev" outside the images); the CLI compares it with its own. */
+export const panelVersion = () => process.env.WARPDOCK_BUILD_VERSION || "dev";
+
 export const setupToken = () => process.env.WARPDOCK_SETUP_TOKEN;
 const AGENT_TOKEN = /^wda_[\w-]{43,}$/u;
 

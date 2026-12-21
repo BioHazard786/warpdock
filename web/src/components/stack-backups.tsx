@@ -23,6 +23,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { When } from "@/components/when";
+import { methodMissing } from "@/lib/agent-version";
 import { formatBytes } from "@/lib/format";
 import { backupStatusQuery, copiesQuery } from "@/lib/queries";
 import { useStackMutation } from "@/lib/use-stack-mutation";
@@ -198,7 +199,7 @@ export const StackBackups = ({
     return <Skeleton className="h-48 w-full rounded-xl" />;
   }
   if (!data) {
-    return error?.message.includes("unknown method") ? (
+    return methodMissing(error) ? (
       <EmptyState icon={IconArchive} title="This host's agent is too old">
         Update the agent on this host to use backups.
       </EmptyState>

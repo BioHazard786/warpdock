@@ -44,6 +44,7 @@ const fakeHub = (refuse?: string) => {
       }
       return answers[method] ?? {};
     },
+    compat: async () => "ok",
     ticket: async () => {
       throw new Error("no key gets a stream");
     },
@@ -132,6 +133,16 @@ describe("the API", () => {
     const res = await send(db, hub, token, `stacks/${agentId}/%E0%A4%A/history`);
     expect(res.status).toBe(400);
     expect(calls).toStrictEqual([]);
+  });
+
+  it("says which release the panel is, for the CLI to compare", async () => {
+    const { agentId, db, owner } = await setup();
+    const token = await keyFor(db, owner, "read");
+    const { hub } = fakeHub();
+    const res = await send(db, hub, token, `stacks/${agentId}/web/history`);
+    expect(res.headers.get("X-Warpdock-Version")).toBe("dev");
+    const refused = await send(db, hub, null, "stacks");
+    expect(refused.headers.get("X-Warpdock-Version")).toBe("dev");
   });
 
   it("answers nobody without a key", async () => {

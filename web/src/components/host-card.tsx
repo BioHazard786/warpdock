@@ -17,6 +17,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { UsageRings } from "@/components/usage-rings";
 import { When } from "@/components/when";
+import { compatNotice, methodMissing } from "@/lib/agent-version";
 import { formatBytes, formatDuration } from "@/lib/format";
 import { hostStatsQuery, sessionQuery } from "@/lib/queries";
 import type { Usage } from "@/lib/usage";
@@ -74,7 +75,7 @@ const notice = (host: Host, limited: boolean, error: Error | null) => {
   if (limited) {
     return "Resources are shown to members who see the whole workspace.";
   }
-  return error?.message.includes("unknown method")
+  return methodMissing(error)
     ? "Update this host's agent to see its resources."
     : error?.message;
 };
@@ -109,6 +110,16 @@ const Resources = ({ stats }: { stats: HostStats }) => {
       </dl>
     </>
   );
+};
+
+/** Says so when the agent's version is not the panel's (never refuses it). */
+const VersionNotice = ({ stats }: { stats: HostStats }) => {
+  const text = compatNotice(stats.compat, stats.version);
+  return text ? (
+    <ItemFooter className="text-muted-foreground justify-center py-0 text-center text-xs">
+      {text}
+    </ItemFooter>
+  ) : null;
 };
 
 /** One Docker host: who it is and how busy it is. */
@@ -184,6 +195,7 @@ export const HostCard = ({
           </>
         ) : null}
       </ItemFooter>
+      {stats ? <VersionNotice stats={stats} /> : null}
     </Item>
   );
 };

@@ -64,9 +64,13 @@ describe("agents", () => {
         calls.push(args.slice(0, 2));
         return Promise.resolve({ cpus: 4 });
       },
+      compat: () => Promise.resolve("behind"),
       ticket: () => Promise.resolve(""),
     };
-    await expect(hostStats(db, hub, owner, id)).resolves.toEqual({ cpus: 4 });
+    await expect(hostStats(db, hub, owner, id)).resolves.toEqual({
+      compat: "behind",
+      cpus: 4,
+    });
     await expect(hostStats(db, hub, client, id)).rejects.toThrow(
       ForbiddenError
     );

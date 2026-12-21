@@ -111,6 +111,9 @@ func run(log *slog.Logger) error {
 	self := env("WARPDOCK_SELF_STACK", selfProject)
 	dataDir := env("WARPDOCK_DATA_DIR", "/var/lib/warpdock")
 	m := &stack.Manager{Guard: g, StacksDir: stacksDir, DataDir: dataDir, Self: self, Window: window, Log: log}
+	if err := m.CheckFormat(); err != nil { // before anything writes: a newer release's state is not ours to change
+		return err
+	}
 	// Events queue on disk until the hub has them, recovery's rollbacks included.
 	a := &agent.Agent{Outbox: filepath.Join(dataDir, "events"), Log: log}
 	m.Notify = a.Emit
@@ -136,7 +139,7 @@ func run(log *slog.Logger) error {
 	}
 	log.Info("warpdock-agent starting", "version", proto.Version, "policy", policyPath, "mode", pol.Mode, "stacks", stacksDir, "self", self)
 	a.URL, a.Token, a.Ops, a.Docker, a.Info, a.Host = hubURL, token, m, look, info, &host.Reader{Disk: stacksDir}
-	a.Hello = proto.Hello{Version: proto.Version, Hostname: hostname, Docker: docker.Version, ReadOnly: pol.ReadOnly(), Self: self}
+	a.Hello = proto.Hello{Version: proto.Version, Protocol: proto.Protocol, Hostname: hostname, Docker: docker.Version, ReadOnly: pol.ReadOnly(), Self: self}
 	a.Run(ctx)
 	return nil
 }

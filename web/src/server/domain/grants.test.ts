@@ -51,6 +51,7 @@ const fakeHub = () => {
       }
       return {};
     },
+    compat: async () => "ok",
     ticket: async (_agentId, method, params) => {
       calls.push({ method, params });
       return "t1";
@@ -191,6 +192,7 @@ describe("backups", () => {
         error: "tar: /srv/secret",
         health: "failing",
       }),
+      compat: async () => "ok",
       ticket: async () => "",
     };
     const shown = JSON.stringify(

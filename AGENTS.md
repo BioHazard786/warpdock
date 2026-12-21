@@ -3,25 +3,25 @@
 
 | Area | Description | Explore |
 |------|-------------|---------|
-| Stack 13 Dirs | 1444 symbols | `analyze(operation:"communities", id:"community-29")` |
-| Server Ssr 14 Dirs | 568 symbols | `analyze(operation:"communities", id:"community-163")` |
-| Server Libs Useisolayouteffect | 470 symbols | `analyze(operation:"communities", id:"community-52")` |
-| Server Ssr 6 Dirs Push | 297 symbols | `analyze(operation:"communities", id:"community-143")` |
-| Libs Better Auth Freeze | 231 symbols | `analyze(operation:"communities", id:"community-108")` |
-| Libs Better Auth 7 Dirs | 212 symbols | `analyze(operation:"communities", id:"community-69")` |
-| Server Libs 5 Dirs Map | 157 symbols | `analyze(operation:"communities", id:"community-67")` |
-| Server Libs 6 Dirs | 150 symbols | `analyze(operation:"communities", id:"community-166")` |
-| 4 Dirs Agentsocket | 144 symbols | `analyze(operation:"communities", id:"community-6")` |
-| Server Libs 3 Dirs Encryptkeymanagement | 125 symbols | `analyze(operation:"communities", id:"community-174")` |
-| Server Libs 3 Dirs Getcurrentadapter | 124 symbols | `analyze(operation:"communities", id:"community-212")` |
-| 1 Dirs Setup | 124 symbols | `analyze(operation:"communities", id:"community-5")` |
-| Libs Better Auth Check | 116 symbols | `analyze(operation:"communities", id:"community-86")` |
-| 4 Dirs Floatingfocusmanager | 113 symbols | `analyze(operation:"communities", id:"community-45")` |
-| Server Domain 4 Dirs | 113 symbols | `analyze(operation:"communities", id:"community-313")` |
-| Agent 2 Dirs | 111 symbols | `analyze(operation:"communities", id:"community-31")` |
-| Libs Better Auth Tooperationnode | 109 symbols | `analyze(operation:"communities", id:"community-114")` |
-| Libs Better Auth Getuserinfo | 105 symbols | `analyze(operation:"communities", id:"community-72")` |
-| Libs Tanstack Parseobjectasync | 95 symbols | `analyze(operation:"communities", id:"community-138")` |
-| Policy 1 Dirs | 94 symbols | `analyze(operation:"communities", id:"community-11")` |
+| Stack 21 Dirs | 2368 symbols | `analyze(operation:"communities", id:"community-58")` |
+| Components 13 Dirs | 1011 symbols | `analyze(operation:"communities", id:"community-183")` |
+| Server Ssr 6 Dirs | 697 symbols | `analyze(operation:"communities", id:"community-78")` |
+| Stack 10 Dirs | 674 symbols | `analyze(operation:"communities", id:"community-18")` |
+| Stack 4 Dirs | 601 symbols | `analyze(operation:"communities", id:"community-61")` |
+| Server Ssr 8 Dirs | 463 symbols | `analyze(operation:"communities", id:"community-114")` |
+| Server Libs 7 Dirs Defineproperty | 432 symbols | `analyze(operation:"communities", id:"community-212")` |
+| Server Domain 8 Dirs | 431 symbols | `analyze(operation:"communities", id:"community-378")` |
+| Server Libs 3 Dirs S | 307 symbols | `analyze(operation:"communities", id:"community-246")` |
+| Server Libs 4 Dirs Push | 289 symbols | `analyze(operation:"communities", id:"community-169")` |
+| Libs Better Auth Freeze | 287 symbols | `analyze(operation:"communities", id:"community-131")` |
+| Stack 2 Dirs Testupdates | 257 symbols | `analyze(operation:"communities", id:"community-60")` |
+| Server Libs 7 Dirs Slice | 240 symbols | `analyze(operation:"communities", id:"community-185")` |
+| Server Libs 5 Dirs Get | 237 symbols | `analyze(operation:"communities", id:"community-198")` |
+| Guard 4 Dirs | 182 symbols | `analyze(operation:"communities", id:"community-3")` |
+| 3 Dirs Call | 173 symbols | `analyze(operation:"communities", id:"community-6")` |
+| Stack 2 Dirs Hostconfig | 133 symbols | `analyze(operation:"communities", id:"community-10")` |
+| Server Libs 3 Dirs Encryptkeymanagement | 128 symbols | `analyze(operation:"communities", id:"community-207")` |
+| Libs Better Auth 2 Dirs | 122 symbols | `analyze(operation:"communities", id:"community-259")` |
+| Libs Better Auth Check | 119 symbols | `analyze(operation:"communities", id:"community-105")` |
 
 <!-- gortex:communities:end -->

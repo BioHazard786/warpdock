@@ -35,8 +35,13 @@ type Event struct {
 	At        time.Time `json:"at"`
 }
 
+// Protocol is the major version of this file's contract (protocol/PROTOCOL.md, "Compatibility").
+// An agent from before it sends none, which reads as 0.
+const Protocol = 1
+
 type Hello struct {
 	Version  string `json:"version"`
+	Protocol int    `json:"protocol,omitempty"`
 	Hostname string `json:"hostname"`
 	Docker   string `json:"docker"`
 	ReadOnly bool   `json:"readOnly"`

@@ -51,6 +51,7 @@ type Hub struct {
 	// Notify delivers events to the workspace's channels; nil stores them without sending.
 	Notify       *notify.Sender
 	OfflineAfter time.Duration // a host gone this long is reported offline; default 2m
+	Version      string        // what agents' versions are compared with; default proto.Version
 
 	store  *store.Store
 	key    string
@@ -97,7 +98,7 @@ func New(s *store.Store, internalKey, publicURL string, log *slog.Logger) *Hub {
 		origin = u.Scheme + "://" + u.Host
 	}
 	return &Hub{
-		TouchEvery: proto.PingEvery, StreamWait: 10 * time.Second, TicketTTL: 30 * time.Second, OfflineAfter: 2 * time.Minute,
+		Version: proto.Version, TouchEvery: proto.PingEvery, StreamWait: 10 * time.Second, TicketTTL: 30 * time.Second, OfflineAfter: 2 * time.Minute,
 		store: s, key: internalKey, origin: origin, public: strings.TrimRight(publicURL, "/"), log: log,
 		conns: map[string]*conn{}, tickets: map[string]ticket{}, streams: map[string]*waiting{}, offline: map[string]bool{}, hooks: map[string]bool{},
 	}
@@ -215,6 +216,9 @@ func (h *Hub) agentSocket(w http.ResponseWriter, r *http.Request) {
 		h.hostEvent(a, "host.online", a.Name+" is back online")
 	}
 	h.log.Info("agent connected", "agent", a.Name, "host", c.hello.Hostname, "version", c.hello.Version)
+	if compat := proto.Compat(c.hello.Version, h.Version); compat == proto.CompatBehind || compat == proto.CompatAhead {
+		h.log.Warn("agent version differs from the hub's", "agent", a.Name, "agentVersion", c.hello.Version, "hubVersion", h.Version, "compat", compat)
+	}
 	go h.keepalive(c)
 	for {
 		var f proto.Frame
@@ -416,11 +420,12 @@ func (h *Hub) listAgents(w http.ResponseWriter, _ *http.Request) {
 		ID          string      `json:"id"`
 		Hello       proto.Hello `json:"hello"`
 		ConnectedAt int64       `json:"connectedAt"`
+		Compat      string      `json:"compat"`
 	}
 	h.mu.Lock()
 	out := []agent{}
 	for _, c := range h.conns {
-		out = append(out, agent{c.agent.ID, c.hello, c.since.UnixMilli()})
+		out = append(out, agent{c.agent.ID, c.hello, c.since.UnixMilli(), proto.Compat(c.hello.Version, h.Version)})
 	}
 	h.mu.Unlock()
 	slices.SortFunc(out, func(a, b agent) int { return strings.Compare(a.ID, b.ID) })
