@@ -20,6 +20,7 @@ import (
 	"github.com/moby/moby/client"
 
 	"github.com/BioHazard786/warpdock/engine/internal/agent"
+	"github.com/BioHazard786/warpdock/engine/internal/backup"
 	"github.com/BioHazard786/warpdock/engine/internal/guard"
 	"github.com/BioHazard786/warpdock/engine/internal/host"
 	"github.com/BioHazard786/warpdock/engine/internal/policy"
@@ -39,6 +40,13 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "adopt" {
 		if err := adopt(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "warpdock-agent adopt:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "restore" {
+		if err := restore(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "warpdock-agent restore:", err)
 			os.Exit(1)
 		}
 		return
@@ -117,6 +125,14 @@ func run(log *slog.Logger) error {
 	info := host.Info{Name: hostname}
 	if res, err := look.Info(ctx, client.InfoOptions{}); err == nil { // in a container the hostname is the container's
 		info = host.Info{Name: res.Info.Name, OS: res.Info.OperatingSystem, Arch: res.Info.Architecture}
+	}
+	if !pol.ReadOnly() {
+		backups, err := backup.Load(env("WARPDOCK_BACKUP_CONFIG", "/etc/warpdock/backup.yaml"))
+		if err != nil {
+			return err
+		}
+		m.EnableBackups(backups, info.Name)
+		go m.RunBackups(ctx, 10*time.Minute)
 	}
 	log.Info("warpdock-agent starting", "version", proto.Version, "policy", policyPath, "mode", pol.Mode, "stacks", stacksDir, "self", self)
 	a.URL, a.Token, a.Ops, a.Docker, a.Info, a.Host = hubURL, token, m, look, info, &host.Reader{Disk: stacksDir}

@@ -71,6 +71,11 @@ export const StatusBadge = ({
 };
 
 const OUTCOMES = {
+  "backed-up": {
+    className: "text-up-ink",
+    icon: IconCircleCheck,
+    label: "Backed up",
+  },
   deployed: {
     className: "text-up-ink",
     icon: IconCircleCheck,

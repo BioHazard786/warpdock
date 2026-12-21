@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/compose-spec/compose-go/v2/types"
@@ -138,6 +139,7 @@ type StackInfo struct {
 	Updates    int             `json:"updates,omitempty"`   // newer images waiting, held ones aside
 	Proposals  int             `json:"proposals,omitempty"` // proposals waiting for a human
 	Elevated   bool            `json:"elevated,omitempty"`  // policy.yaml gives it rights beyond the default
+	Backup     string          `json:"backup,omitempty"`    // fresh, stale or failing; empty when it is not backed up
 }
 
 type ContainerInfo struct {
@@ -153,6 +155,9 @@ type ContainerInfo struct {
 
 // managed reports whether Warpdock owns the stack: its compose file is under the stacks root.
 func (m *Manager) managed(stack string) bool {
+	if isDrill(stack) {
+		return false
+	}
 	if !policy.StackName.MatchString(stack) {
 		return false
 	}
@@ -190,6 +195,11 @@ func (m *Manager) Inventory(ctx context.Context) (*Inventory, error) {
 			if ps, err := m.Proposals(name); err == nil {
 				info.Proposals = len(ps)
 			}
+			if m.Backups != nil && name != m.Self {
+				if h := m.backupHealth(name, m.readBackups(name), time.Now()); h != "off" {
+					info.Backup = h
+				}
+			}
 		}
 		inv.Stacks = append(inv.Stacks, info)
 		index[name] = len(inv.Stacks) - 1
@@ -211,6 +221,9 @@ func (m *Manager) Inventory(ctx context.Context) (*Inventory, error) {
 			info.Health = string(ct.Health.Status)
 		}
 		project := ct.Labels[api.ProjectLabel]
+		if isDrill(project) {
+			continue
+		}
 		if project == "" {
 			inv.Containers = append(inv.Containers, info)
 			continue

@@ -37,6 +37,8 @@ export interface ContainerInfo {
 }
 export interface StackInfo {
   containers: ContainerInfo[];
+  /** How its backups are doing: fresh, stale or failing; absent when they are off. */
+  backup?: string;
   /** policy.yaml gives it rights beyond the default: whoever deploys it may control the host. */
   elevated?: boolean;
   managed: boolean;
@@ -89,7 +91,8 @@ export interface HistoryEntry {
   files: string[];
   finished: string;
   id: string;
-  outcome: DeployOutcome;
+  /** backed-up: a scheduled or manual backup, no deploy. */
+  outcome: DeployOutcome | "backed-up";
   reason?: string;
   /** A Git deploy: the commit and its first line. */
   commit?: string;
@@ -804,4 +807,172 @@ export const streamTicket = async (
     await recordAudit(db, actor, "container.exec", `${host.name}/${container}`);
   }
   return ticket;
+};
+
+/** A copy in the host's backup repository (engine/internal/backup/store.go). */
+export interface BackupCopy {
+  bytes: number;
+  host: string;
+  id: string;
+  key: string;
+  stack: string;
+  taken: string;
+  trigger: string;
+}
+/** engine/internal/stack/backup.go; everything about it is set in backup.yaml on the host. */
+export interface BackupStatus {
+  configured: boolean;
+  copyError?: string;
+  /** s3 or folder; absent: snapshots stay on the host. */
+  destination?: string;
+  drill?: { at: string; id?: string; ok: boolean; reason?: string };
+  error?: string;
+  /** Absent when backup.yaml skips the stack. */
+  every?: string;
+  fetchError?: string;
+  fetched?: BackupCopy;
+  health: "off" | "fresh" | "stale" | "failing";
+  lastBackup?: string;
+  lastCopy?: string;
+  lockDays?: number;
+  outageSeconds?: number;
+  /** Snapshots waiting to be uploaded. */
+  pending?: number;
+  running?: "backup" | "fetch" | "drill";
+  /** "02:00-04:00", UTC. */
+  window?: string;
+}
+
+/** How a stack's backups are doing. Error texts can quote paths and containers, like logs. */
+export const backupStatus = async (
+  db: Db,
+  hub: Hub,
+  actor: Actor,
+  input: unknown
+): Promise<BackupStatus> => {
+  requirePermission(actor, { stack: ["read"] });
+  const { agentId, stack } = target.parse(input);
+  await ownedStack(db, actor, agentId, stack);
+  const status = (await hub.call(
+    agentId,
+    hostMethod(actor, "backups"),
+    { stack },
+    INVENTORY_TIMEOUT_MS
+  )) as BackupStatus;
+  if (can(actor.role, { stack: ["logs"] })) {
+    return status;
+  }
+  const {
+    copyError: _c,
+    drill,
+    error: _e,
+    fetchError: _f,
+    ...shown
+  } = status;
+  return drill
+    ? { ...shown, drill: { at: drill.at, id: drill.id, ok: drill.ok } }
+    : shown;
+};
+
+/** API keys only read backup status. */
+const person = (actor: Actor) => {
+  requirePermission(actor, { stack: ["deploy"] });
+  if (actor.key) {
+    throw new ForbiddenError();
+  }
+};
+
+/**
+ * Copies are found by stack name in a repository that several hosts can share, so a grant for
+ * `web` on one host says nothing about a copy of another host's `web`.
+ */
+const allStacks = (actor: Actor) => {
+  if (actor.grants !== null) {
+    throw new ForbiddenError(
+      "Copies can come from other hosts, so they need access to all stacks."
+    );
+  }
+};
+
+export const listCopies = async (
+  db: Db,
+  hub: Hub,
+  actor: Actor,
+  input: unknown
+) => {
+  person(actor);
+  allStacks(actor);
+  const { agentId, stack } = target.parse(input);
+  await ownedStack(db, actor, agentId, stack);
+  const res = (await hub.call(agentId, "backups.copies", { stack })) as {
+    copies: BackupCopy[] | null;
+  };
+  return res.copies ?? [];
+};
+
+/** Takes a backup now; the host answers at once and works in the background. */
+export const runBackup = async (
+  db: Db,
+  hub: Hub,
+  actor: Actor,
+  input: unknown
+) => {
+  person(actor);
+  const { agentId, stack } = target.parse(input);
+  const host = await ownedStack(db, actor, agentId, stack);
+  return audited(
+    db,
+    actor,
+    "stack.backup",
+    `${host.name}/${stack}`,
+    () =>
+      hub.call(agentId, "backups.run", {
+        by: actor.userId,
+        stack,
+      }) as Promise<BackupStatus>
+  );
+};
+
+export const fetchInput = target.extend({
+  key: z.string().regex(/^[\w-]+$/u),
+});
+
+/** Brings a copy onto the host, where restoring it is an ordinary undo. */
+export const fetchCopy = async (
+  db: Db,
+  hub: Hub,
+  actor: Actor,
+  input: unknown
+) => {
+  person(actor);
+  allStacks(actor);
+  const { agentId, ...params } = fetchInput.parse(input);
+  const host = await ownedStack(db, actor, agentId, params.stack);
+  return audited(
+    db,
+    actor,
+    "stack.fetch-copy",
+    `${host.name}/${params.stack}`,
+    () => hub.call(agentId, "backups.fetch", params) as Promise<BackupStatus>,
+    () => ({ copy: params.key })
+  );
+};
+
+/** Boots the newest copy beside the stack to prove it restores. */
+export const runDrill = async (
+  db: Db,
+  hub: Hub,
+  actor: Actor,
+  input: unknown
+) => {
+  person(actor);
+  const { agentId, stack } = target.parse(input);
+  const host = await ownedStack(db, actor, agentId, stack);
+  return audited(
+    db,
+    actor,
+    "stack.drill",
+    `${host.name}/${stack}`,
+    () => hub.call(agentId, "drill", { stack }) as Promise<BackupStatus>
+  );
 };

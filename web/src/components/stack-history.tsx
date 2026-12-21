@@ -29,6 +29,7 @@ import { deployStackFn, planStackFn } from "@/server/functions/stacks";
 /** What happened, in the words of the one who did it; an auto-update has nobody behind it. */
 const VERB: Record<string, string> = {
   api: "deployed a proposed change to",
+  backup: "backed up",
   deploy: "deployed",
   git: "deployed a commit to",
   hook: "deployed, from a hook,",
@@ -38,6 +39,7 @@ const VERB: Record<string, string> = {
 
 /** Deploys nobody asked for in person. */
 const WHO: Record<string, string> = {
+  backup: "The schedule",
   git: "Git",
   hook: "A deploy hook",
   update: "Auto-update",
@@ -72,18 +74,19 @@ const Changes = ({ changes }: { changes: HistoryEntry["changes"] }) =>
     </ul>
   ) : null;
 
-/** Plans and runs the undo of one deploy: the stack goes back to how it was before it. */
-const UndoPanel = ({
+/** Plans and runs the undo of one deploy, or the restore of a backup. */
+export const UndoPanel = ({
   agentId,
   entry,
   onDone,
   stack,
 }: {
   agentId: string;
-  entry: HistoryEntry;
+  entry: Pick<HistoryEntry, "data" | "id" | "started" | "trigger">;
   onDone: () => void;
   stack: string;
 }) => {
+  const backup = entry.trigger === "backup";
   const queryClient = useQueryClient();
   const [withData, setWithData] = useState(false);
   const [plan, setPlan] = useState<Plan>();
@@ -108,15 +111,15 @@ const UndoPanel = ({
       setPlan(undefined);
       toast.add({
         description: res.reason,
-        title: "The undo failed and was rolled back: nothing changed.",
+        title: `The ${backup ? "restore" : "undo"} failed and was rolled back: nothing changed.`,
         type: "error",
       });
       return;
     }
     toast.add({
       title: withData
-        ? "Undone, data included."
-        : "Undone. The data stays as it was.",
+        ? `${backup ? "Restored" : "Undone"}, data included.`
+        : `${backup ? "Restored" : "Undone"}. The data stays as it was.`,
       type: "success",
     });
     onDone();
@@ -125,8 +128,9 @@ const UndoPanel = ({
   return (
     <div className="flex flex-col gap-4 rounded-xl border border-dashed p-4">
       <p className="text-muted-foreground text-sm">
-        Puts back the files from before this deploy, and the images the stack
-        ran then.
+        {backup
+          ? "Puts back the files as they were at this backup, and the images the stack ran then."
+          : "Puts back the files from before this deploy, and the images the stack ran then."}
       </p>
       <Field orientation="horizontal">
         <Checkbox
@@ -160,13 +164,14 @@ const UndoPanel = ({
         ) : (
           <IconListDetails data-icon="inline-start" />
         )}
-        Plan the undo
+        {backup ? "Plan the restore" : "Plan the undo"}
       </Button>
       {watching > 0 ? (
         <DeployOutput agentId={agentId} key={watching} stack={stack} wait />
       ) : null}
       {plan ? (
         <PlanCard
+          backup={backup}
           busy={busy}
           deploying={undo.isPending}
           onDeploy={() => undo.mutate(plan.hash)}
@@ -248,16 +253,18 @@ const Entry = ({
           <p className="text-muted-foreground text-sm">{e.reason}</p>
         ) : null}
         <div className="-ml-2 flex gap-1">
-          <Button
-            aria-expanded={reading}
-            onClick={onRead}
-            size="xs"
-            variant="ghost"
-          >
-            <IconTerminal data-icon="inline-start" />
-            Output
-          </Button>
-          {canDeploy && e.outcome === "deployed" ? (
+          {e.outcome === "backed-up" ? null : (
+            <Button
+              aria-expanded={reading}
+              onClick={onRead}
+              size="xs"
+              variant="ghost"
+            >
+              <IconTerminal data-icon="inline-start" />
+              Output
+            </Button>
+          )}
+          {canDeploy && ["backed-up", "deployed"].includes(e.outcome) ? (
             <Button
               aria-expanded={undoing}
               onClick={onUndo}
@@ -265,7 +272,7 @@ const Entry = ({
               variant="ghost"
             >
               <IconArrowBackUp data-icon="inline-start" />
-              Undo
+              {e.outcome === "backed-up" ? "Restore" : "Undo"}
             </Button>
           ) : null}
         </div>

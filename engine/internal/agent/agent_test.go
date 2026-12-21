@@ -25,6 +25,7 @@ import (
 	"github.com/BioHazard786/warpdock/engine/internal/host"
 	"github.com/BioHazard786/warpdock/engine/internal/hub"
 	"github.com/BioHazard786/warpdock/engine/internal/proto"
+	"github.com/BioHazard786/warpdock/engine/internal/backup"
 	"github.com/BioHazard786/warpdock/engine/internal/stack"
 	"github.com/BioHazard786/warpdock/engine/internal/store"
 )
@@ -166,6 +167,25 @@ func (f *fakeOps) ProposalRedacted(s, id string) (any, error) {
 }
 func (f *fakeOps) HistoryRedacted(s string) (any, error) {
 	return map[string]any{"deploys": []string{"red"}}, nil
+}
+func (f *fakeOps) BackupStatus(s string) (*stack.BackupStatus, error) {
+	return &stack.BackupStatus{Health: "fresh"}, nil
+}
+func (f *fakeOps) BackupRedacted(s string) (any, error) { return map[string]any{"health": "red"}, nil }
+func (f *fakeOps) StartBackup(s, by string) (*stack.BackupStatus, error) {
+	f.record("backup " + s + " " + by)
+	return &stack.BackupStatus{Running: "backup"}, nil
+}
+func (f *fakeOps) Copies(context.Context, string) ([]backup.Copy, error) {
+	return []backup.Copy{{Key: "k1", Host: "alpha"}}, nil
+}
+func (f *fakeOps) StartFetch(s, key string) (*stack.BackupStatus, error) {
+	f.record("fetch " + s + " " + key)
+	return &stack.BackupStatus{Running: "fetch"}, nil
+}
+func (f *fakeOps) StartDrill(s string) (*stack.BackupStatus, error) {
+	f.record("drill " + s)
+	return &stack.BackupStatus{Running: "drill"}, nil
 }
 func (f *fakeOps) ProposeAPI(s, author string, files map[string][]byte) (*stack.Proposal, error) {
 	f.record(fmt.Sprintf("propose %s %s %d", s, author, len(files)))
@@ -333,6 +353,12 @@ func TestCalls(t *testing.T) {
 	}
 	// What API keys call.
 	for _, c := range [][3]string{
+		{"backups", `{"stack":"app"}`, `"health":"fresh"`},
+		{"backups.redacted", `{"stack":"app"}`, `"health":"red"`},
+		{"backups.run", `{"stack":"app","by":"u1"}`, `"running":"backup"`},
+		{"backups.copies", `{"stack":"app"}`, `"key":"k1"`},
+		{"backups.fetch", `{"stack":"app","key":"k1"}`, `"running":"fetch"`},
+		{"drill", `{"stack":"app"}`, `"running":"drill"`},
 		{"files.redacted", `{"stack":"app"}`, `__warpdock_hidden__`},
 		{"plan.redacted", `{"stack":"app","files":{"compose.yaml":"x"}}`, `"hash":"rh"`},
 		{"proposals.redacted", `{"stack":"app"}`, `"proposals":["red"]`},

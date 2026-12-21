@@ -1,4 +1,5 @@
 import {
+  IconArchive,
   IconDownload,
   IconGitPullRequest,
   IconLock,
@@ -195,6 +196,26 @@ const StacksPage = () => {
                             ? "1 update"
                             : `${s.updates} updates`}
                         </Badge>
+                      ) : null}
+                      {s.backup === "failing" || s.backup === "stale" ? (
+                        <Badge variant="outline">
+                          <IconArchive
+                            data-icon="inline-start"
+                            className="text-down-ink"
+                          />
+                          {s.backup === "failing"
+                            ? "backup failing"
+                            : "backup overdue"}
+                        </Badge>
+                      ) : null}
+                      {s.backup === "fresh" ? (
+                        <span title="Backed up">
+                          <IconArchive
+                            aria-hidden
+                            className="text-up-ink size-4"
+                          />
+                          <span className="sr-only">backed up</span>
+                        </span>
                       ) : null}
                       {s.proposals ? (
                         <Badge>

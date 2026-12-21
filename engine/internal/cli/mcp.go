@@ -79,6 +79,10 @@ func newMCP(c *client) *mcp.Server {
 		func(ctx context.Context, _ *mcp.CallToolRequest, a stackArg) (*mcp.CallToolResult, any, error) {
 			return answer(ctx, "GET", a.Stack, "/history", nil)
 		})
+	mcp.AddTool(s, &mcp.Tool{Name: "backup_status", Description: "Whether a stack is backed up: its health, last backup, last off-site copy and last restore drill."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, a stackArg) (*mcp.CallToolResult, any, error) {
+			return answer(ctx, "GET", a.Stack, "/backups", nil)
+		})
 	mcp.AddTool(s, &mcp.Tool{Name: "logs", Description: "Read the last lines of one container's log."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, a logsArgs) (*mcp.CallToolResult, any, error) {
 			if a.Tail == 0 {

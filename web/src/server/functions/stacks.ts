@@ -5,6 +5,12 @@ import { db } from "@/db/index";
 
 import {
   actionInput,
+  backupStatus,
+  fetchCopy,
+  fetchInput,
+  listCopies,
+  runBackup,
+  runDrill,
   containerAction,
   containerInput,
   deployInput,
@@ -147,3 +153,28 @@ export const unlinkGitFn = createServerFn({ method: "POST" })
   .middleware([actorMiddleware])
   .validator(typed(target))
   .handler(({ context, data }) => unlinkGit(db, hub, context.actor, data));
+
+export const backupStatusFn = createServerFn({ method: "GET" })
+  .middleware([actorMiddleware])
+  .validator(typed(target))
+  .handler(({ context, data }) => backupStatus(db, hub, context.actor, data));
+
+export const listCopiesFn = createServerFn({ method: "GET" })
+  .middleware([actorMiddleware])
+  .validator(typed(target))
+  .handler(({ context, data }) => listCopies(db, hub, context.actor, data));
+
+export const runBackupFn = createServerFn({ method: "POST" })
+  .middleware([actorMiddleware])
+  .validator(typed(target))
+  .handler(({ context, data }) => runBackup(db, hub, context.actor, data));
+
+export const fetchCopyFn = createServerFn({ method: "POST" })
+  .middleware([actorMiddleware])
+  .validator(typed(fetchInput))
+  .handler(({ context, data }) => fetchCopy(db, hub, context.actor, data));
+
+export const runDrillFn = createServerFn({ method: "POST" })
+  .middleware([actorMiddleware])
+  .validator(typed(target))
+  .handler(({ context, data }) => runDrill(db, hub, context.actor, data));

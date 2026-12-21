@@ -37,6 +37,20 @@ So the worst a compromised panel can do on a host with the default policy is wha
 
 `mode: read-only` in the policy turns a host into one the panel can only look at.
 
+### Backups
+
+Where copies go, their password, how long they are kept and their lock are set in `/etc/warpdock/backup.yaml` on the host. No call from the panel changes them or deletes a copy. A compromised panel can take backups (which stops services while they are copied), run drills, download copies to a host and restore them over a stack, from any host that shares the repository; a restore snapshots what it replaces first. API keys can only read a stack's backup status.
+
+With `lock` set on an S3 bucket that has Object Lock, the data of a copy cannot be deleted or overwritten until the lock ends, by the panel, the agent, root on the host or anyone else holding the bucket key. What that does not cover:
+
+- **Hiding is not deleting.** The bucket key can put delete markers over the copies, and Kopia's few unlocked bookkeeping objects can be removed, so the repository can look empty. The data is still there: `warpdock-agent restore --at <time before>` reads it. Someone has to notice and do that before the lock ends.
+- **Whoever has `backup.yaml`** has the password and reads every copy in the repository. Root on one host that shares a repository reads the other hosts' copies; give hosts that do not trust each other their own bucket or prefix, password and key. Members limited to some stacks cannot list or download copies for the same reason.
+- **Later copies are only as good as the host.** An attacker on the host can make every backup from then on worthless. The lock protects the ones taken before.
+- **A folder has no lock**, nor does a bucket without Object Lock. Whoever can write there can delete the copies.
+- **The storage account's owner** can close the account.
+
+A drill runs the images and compose file of a copy. It gets no published ports, no network out, no bind mounts outside its own directory and none of the rights `policy.yaml` gives the stack.
+
 ### Between workspaces
 
 Every server call resolves the caller's workspace and role on the server. A workspace's hosts are only reachable through that workspace; the web app checks the host belongs to it before calling the hub. Tests cover both.

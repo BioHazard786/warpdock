@@ -8,8 +8,10 @@ import { listLimitsFn } from "@/server/functions/grants";
 import { listHooksFn } from "@/server/functions/hooks";
 import { getSessionFn } from "@/server/functions/session";
 import {
+  backupStatusFn,
   deployStatusFn,
   gitStateFn,
+  listCopiesFn,
   listProposalsFn,
   listStacksFn,
   proposalDetailFn,
@@ -96,6 +98,23 @@ export const stackUpdatesQuery = (agentId: string, stack: string) =>
   queryOptions({
     queryFn: () => stackUpdatesFn({ data: { agentId, stack } }),
     queryKey: ["stack-updates", agentId, stack],
+  });
+
+export const backupStatusQuery = (agentId: string, stack: string) =>
+  queryOptions({
+    queryFn: () => backupStatusFn({ data: { agentId, stack } }),
+    queryKey: ["backups", agentId, stack],
+    // Backups, fetches and drills run on the host after the call has answered.
+    refetchInterval: (query) => (query.state.data?.running ? 3000 : 30_000),
+    retry: false,
+  });
+
+/** `newest`: when the last copy was made, so a new one reloads the list. */
+export const copiesQuery = (agentId: string, stack: string, newest = "") =>
+  queryOptions({
+    queryFn: () => listCopiesFn({ data: { agentId, stack } }),
+    queryKey: ["backup-copies", agentId, stack, newest],
+    retry: false,
   });
 
 export const eventsQuery = queryOptions({

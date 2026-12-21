@@ -20,9 +20,13 @@ import (
 // manifest, and (for the newest keepData deploys) the data. Older ones lose their data first,
 // then everything once keepHistory newer ones exist.
 const (
-	keepData     = 3
-	keepHistory  = 20
-	manifestFile = "manifest.json"
+	keepData    = 3
+	keepHistory = 20
+	// Backups are counted apart from deploys, or a week of nightly ones would push out every undo
+	// point. Only the newest keeps its data on the host; the rest live at the destination.
+	keepBackups    = 10
+	keepBackupData = 1
+	manifestFile   = "manifest.json"
 )
 
 // manifest is the journal of a finished deploy, with how it ended.
@@ -136,17 +140,33 @@ func (m *Manager) finish(j *journal, outcome string) {
 	if j.Proposal != "" {
 		m.settle(j, outcome)
 	}
+	m.stage(j, outcome)
 	m.prune(j.Stack)
 }
 
-// prune drops the data of all but the newest keepData snapshots, with what failed versions left
-// in the stack directory, and every snapshot beyond keepHistory.
+// prune drops the data of all but the newest snapshots, with what failed versions left in the
+// stack directory, and every snapshot beyond what the history keeps.
 func (m *Manager) prune(stack string) {
 	base := filepath.Join(m.DataDir, "snapshots", stack)
 	dirs, _ := os.ReadDir(base)
-	if len(dirs) <= keepData {
+	var deploys, backups []string
+	for _, d := range dirs {
+		if mf, err := readManifest(filepath.Join(base, d.Name())); err == nil && mf.Trigger == triggerBackup {
+			backups = append(backups, d.Name())
+		} else {
+			deploys = append(deploys, d.Name())
+		}
+	}
+	m.pruneKind(stack, deploys, keepData, keepHistory)
+	m.pruneKind(stack, backups, keepBackupData, keepBackups)
+}
+
+// pruneKind keeps the data of the newest data snapshots of ids (oldest first) and the newest history of them at all.
+func (m *Manager) pruneKind(stack string, ids []string, data, history int) {
+	if len(ids) <= data {
 		return
 	}
+	base := filepath.Join(m.DataDir, "snapshots", stack)
 	root, err := os.OpenRoot(filepath.Join(m.StacksDir, stack))
 	if err != nil {
 		m.log().Error("pruning old snapshots", "stack", stack, "error", err)
@@ -154,8 +174,8 @@ func (m *Manager) prune(stack string) {
 	}
 	defer root.Close()
 	var images []string // what removed deploys could go back to
-	for i, d := range dirs[:len(dirs)-keepData] {
-		dir := filepath.Join(base, d.Name())
+	for i, id := range ids[:len(ids)-data] {
+		dir := filepath.Join(base, id)
 		b, _ := os.ReadFile(filepath.Join(dir, "failed", asideList))
 		for rel := range strings.SplitSeq(string(b), "\x00") {
 			if rel == "" {
@@ -167,7 +187,7 @@ func (m *Manager) prune(stack string) {
 		}
 		os.RemoveAll(filepath.Join(dir, "failed"))
 		os.RemoveAll(filepath.Join(dir, "data"))
-		if len(dirs)-i > keepHistory {
+		if len(ids)-i > history {
 			if mf, err := readManifest(dir); err == nil {
 				images = slices.AppendSeq(images, maps.Values(mf.Images))
 			}

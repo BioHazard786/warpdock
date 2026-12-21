@@ -211,7 +211,7 @@ func TestPullStaysInItsFolder(t *testing.T) {
 
 func TestHistoryAndLogs(t *testing.T) {
 	p := newPanel(t, map[string]string{
-		"GET stacks/h1/web/history":                 `{"deploys":[{"id":"d1","outcome":"deployed","by":"Ana"}]}`,
+		"GET stacks/h1/web/history":                   `{"deploys":[{"id":"d1","outcome":"deployed","by":"Ana"}]}`,
 		"GET stacks/h1/web/logs?container=api&tail=5": `{"lines":["ready"]}`,
 	})
 	if code, out := p.run("history", "prod/web"); code != 0 || !strings.Contains(out, "Ana") {
@@ -219,6 +219,18 @@ func TestHistoryAndLogs(t *testing.T) {
 	}
 	if code, out := p.run("logs", "prod/web", "api", "5"); code != 0 || out != "ready\n" {
 		t.Fatalf("%d\n%s", code, out)
+	}
+}
+
+func TestBackups(t *testing.T) {
+	p := newPanel(t, map[string]string{
+		"GET stacks/h1/web/backups": `{"configured":true,"health":"fresh","destination":"s3","lockDays":30,"lastCopy":"2026-12-16T02:10:00Z","drill":{"at":"2026-12-15T02:30:00Z","ok":true}}`,
+	})
+	code, out := p.run("backups", "prod/web")
+	for _, want := range []string{"fresh", "s3, locked for 30 days", "2026-12-16T02:10:00Z", "never", "passed 2026-12-15T02:30:00Z"} {
+		if code != 0 || !strings.Contains(out, want) {
+			t.Fatalf("%d, want %q in\n%s", code, want, out)
+		}
 	}
 }
 
@@ -260,7 +272,7 @@ func TestMCP(t *testing.T) {
 	}
 	slices.Sort(names)
 	// Exactly these: no deploy tool, a person approves in the panel.
-	if want := []string{"history", "list_stacks", "logs", "plan", "propose", "read_files"}; !slices.Equal(names, want) {
+	if want := []string{"backup_status", "history", "list_stacks", "logs", "plan", "propose", "read_files"}; !slices.Equal(names, want) {
 		t.Fatalf("tools: %v", names)
 	}
 

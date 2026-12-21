@@ -398,7 +398,11 @@ type Event = Awaited<ReturnType<typeof listEventsFn>>[number];
 
 /** What each kind of event is, in a word or two; an unknown kind shows as recorded. */
 const KIND: Record<string, string> = {
+  "backup.failed": "Backup failed",
+  "backup.skipped": "Backup skipped",
+  "backup.stale": "Backup overdue",
   "deploy.rolled-back": "Rolled back",
+  "drill.failed": "Drill failed",
   "host.offline": "Offline",
   "git.failed": "Git failed",
   "hook.failed": "Hook failed",

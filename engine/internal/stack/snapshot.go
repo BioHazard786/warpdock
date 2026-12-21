@@ -17,6 +17,8 @@ import (
 	"github.com/docker/compose/v5/pkg/api"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
+	"sync"
+	"time"
 )
 
 // Mount is data a deploy snapshots: one of the stack's own volumes, a directory inside the
@@ -248,19 +250,55 @@ func copyIn(ctx context.Context, c *client.Client, stack string, mounts []Mount,
 	return nil
 }
 
-// size estimates the snapshot: volume sizes from Docker, bind directories by walking them.
-func size(ctx context.Context, c *client.Client, mounts []Mount) int64 {
-	if len(mounts) == 0 {
-		return 0
+// volumeSizes keeps Docker's answer for a while: it measures every volume on the host to give it,
+// and each plan asks.
+type volumeSizes struct {
+	mu    sync.Mutex
+	at    time.Time
+	sizes map[string]int64
+}
+
+func (v *volumeSizes) of(names []string, now time.Time, ask func() (map[string]int64, error)) map[string]int64 {
+	if len(names) == 0 {
+		return nil
 	}
-	vols := map[string]int64{}
-	if du, err := c.DiskUsage(ctx, client.DiskUsageOptions{Volumes: true, Verbose: true}); err == nil {
-		for _, v := range du.Volumes.Items {
-			if v.UsageData != nil {
-				vols[v.Name] = v.UsageData.Size
-			}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	fresh := now.Sub(v.at) < 10*time.Minute
+	for _, name := range names {
+		if _, ok := v.sizes[name]; !ok {
+			fresh = false
 		}
 	}
+	if !fresh {
+		if sizes, err := ask(); err == nil {
+			v.sizes, v.at = sizes, now
+		}
+	}
+	return v.sizes
+}
+
+// size estimates the snapshot: volume sizes from Docker, bind directories by walking them.
+func (m *Manager) size(ctx context.Context, c *client.Client, mounts []Mount) int64 {
+	var names []string
+	for _, mt := range mounts {
+		if mt.Kind == "volume" {
+			names = append(names, mt.Name)
+		}
+	}
+	vols := m.volumes.of(names, time.Now(), func() (map[string]int64, error) {
+		du, err := c.DiskUsage(ctx, client.DiskUsageOptions{Volumes: true, Verbose: true})
+		if err != nil {
+			return nil, err
+		}
+		sizes := map[string]int64{}
+		for _, v := range du.Volumes.Items {
+			if v.UsageData != nil {
+				sizes[v.Name] = v.UsageData.Size
+			}
+		}
+		return sizes, nil
+	})
 	var n int64
 	for _, mt := range mounts {
 		if mt.Kind == "volume" {

@@ -30,6 +30,7 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 
+	"github.com/BioHazard786/warpdock/engine/internal/backup"
 	"github.com/BioHazard786/warpdock/engine/internal/host"
 	"github.com/BioHazard786/warpdock/engine/internal/proto"
 	"github.com/BioHazard786/warpdock/engine/internal/stack"
@@ -69,6 +70,13 @@ type Ops interface {
 	ProposeAPI(stack, author string, files map[string][]byte) (*stack.Proposal, error)
 	LogsTail(ctx context.Context, stack, container string, tail int) ([]string, error)
 	RedactDeploy(stack string, files map[string][]byte, r *stack.Result, err error) (*stack.Result, error)
+	// Backups. The long ones run in the background; BackupStatus says how they went.
+	BackupStatus(stack string) (*stack.BackupStatus, error)
+	BackupRedacted(stack string) (any, error)
+	StartBackup(stack, by string) (*stack.BackupStatus, error)
+	Copies(ctx context.Context, stack string) ([]backup.Copy, error)
+	StartFetch(stack, key string) (*stack.BackupStatus, error)
+	StartDrill(stack string) (*stack.BackupStatus, error)
 }
 
 type Agent struct {
@@ -297,7 +305,7 @@ func (a *Agent) session(ctx context.Context) error {
 
 type params struct {
 	Stack, Container, Op, PlanHash, By string
-	ID, Proposal, Author               string
+	ID, Proposal, Author, Key          string
 	URL, Branch, Path, Mode, Interval  string
 	Files                              map[string]string
 	Tail                               int
@@ -388,8 +396,12 @@ func (a *Agent) handle(ctx context.Context, f proto.Frame) (any, error) {
 		st, ok := a.deploys[p.Stack]
 		a.mu.Unlock()
 		if !ok { // since the agent started: the last deploy the host recorded
-			if h, err := a.Ops.History(p.Stack); err == nil && len(h) > 0 {
-				st.Last = &stack.Result{ID: h[0].ID, Outcome: h[0].Outcome, Reason: h[0].Reason}
+			h, _ := a.Ops.History(p.Stack)
+			for _, e := range h {
+				if e.Trigger != "backup" { // a backup is in the history, but it is no deploy
+					st.Last = &stack.Result{ID: e.ID, Outcome: e.Outcome, Reason: e.Reason}
+					break
+				}
 			}
 		}
 		return st, nil
@@ -433,6 +445,24 @@ func (a *Agent) handle(ctx context.Context, f proto.Frame) (any, error) {
 	case "logs.tail":
 		lines, err := a.Ops.LogsTail(ctx, p.Stack, p.Container, p.Tail)
 		return map[string]any{"lines": lines}, err
+	// There is deliberately no method that deletes a copy or changes where copies go: that is
+	// backup.yaml's, on the host.
+	case "backups":
+		return a.Ops.BackupStatus(p.Stack)
+	case "backups.redacted":
+		return a.Ops.BackupRedacted(p.Stack)
+	case "backups.run":
+		return a.Ops.StartBackup(p.Stack, p.By)
+	case "backups.copies":
+		copies, err := a.Ops.Copies(ctx, p.Stack)
+		return map[string]any{"copies": copies}, err
+	case "backups.fetch":
+		if p.Key == "" {
+			return nil, errors.New("key is required")
+		}
+		return a.Ops.StartFetch(p.Stack, p.Key)
+	case "drill":
+		return a.Ops.StartDrill(p.Stack)
 	case "git":
 		return a.Ops.GitState(p.Stack)
 	case "git.link":

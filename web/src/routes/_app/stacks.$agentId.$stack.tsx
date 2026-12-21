@@ -1,4 +1,5 @@
 import {
+  IconArchive,
   IconBox,
   IconDownload,
   IconFileCode,
@@ -21,6 +22,7 @@ import { ContainerStats } from "@/components/container-stats";
 import { ContainerTable } from "@/components/container-table";
 import { LogStream } from "@/components/log-stream";
 import { SimpleSelect } from "@/components/simple-select";
+import { StackBackups } from "@/components/stack-backups";
 import { StackEditor } from "@/components/stack-editor";
 import { StackGit } from "@/components/stack-git";
 import { StackHistory } from "@/components/stack-history";
@@ -67,12 +69,14 @@ const TABS = [
   "files",
   "updates",
   "history",
+  "backups",
   "logs",
   "shell",
 ] as const;
 type Tab = (typeof TABS)[number];
 
 const TAB_META = {
+  backups: { icon: IconArchive, label: "Backups" },
   containers: { icon: IconBox, label: "Containers" },
   files: { icon: IconFileCode, label: "Files" },
   history: { icon: IconHistory, label: "History" },
@@ -340,6 +344,7 @@ const StackTabs = ({
   const hasContainers = containers.length > 0;
   // Tabs stay put when a stack stops or goes down, so nobody is moved off the one they read.
   const shown: Record<Tab, boolean> = {
+    backups: managed,
     containers: true,
     files: canDeploy,
     history: managed && canLogs,
@@ -364,7 +369,7 @@ const StackTabs = ({
   }
   return (
     <Tabs onValueChange={(v) => open(v as Tab)} value={tab}>
-      {/* Six labels do not fit a phone: icons only there, the label still read out. */}
+      {/* Seven labels do not fit a phone: icons only there, the label still read out. */}
       <TabsList className="max-w-full" variant="line">
         {tabs.map((t) => {
           const { icon: Icon, label } = TAB_META[t];
@@ -452,6 +457,11 @@ const StackTabs = ({
       {shown.history ? (
         <TabsContent className="pt-4" value="history">
           <StackHistory agentId={agentId} canDeploy={canDeploy} stack={stack} />
+        </TabsContent>
+      ) : null}
+      {shown.backups ? (
+        <TabsContent className="pt-4" value="backups">
+          <StackBackups agentId={agentId} canDeploy={canDeploy} stack={stack} />
         </TabsContent>
       ) : null}
       {shown.logs ? (

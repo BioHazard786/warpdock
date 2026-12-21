@@ -21,6 +21,7 @@ const fakeHub = (refuse?: string) => {
   const answers: Record<string, unknown> = {
     "deploy.redacted": { id: "d1", outcome: "deployed" },
     "files.redacted": { files: { ".env": "A=__warpdock_hidden__\n" } },
+    "backups.redacted": { configured: true, health: "fresh" },
     "history.redacted": { deploys: [{ id: "d1" }] },
     inventory: {
       containers: [],
@@ -87,6 +88,7 @@ const routes = (agentId: string): [KeyScope, string, string, unknown?][] => {
   const at = `stacks/${agentId}/web`;
   return [
     ["read", "inventory", "stacks"],
+    ["read", "backups.redacted", `${at}/backups`],
     ["read", "history.redacted", `${at}/history`],
     ["read", "proposals.redacted", `${at}/proposals`],
     ["read", "logs.tail", `${at}/logs?container=web-app-1&tail=5`],

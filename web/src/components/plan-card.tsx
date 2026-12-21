@@ -93,7 +93,12 @@ const badges = (names: string[]) =>
     </Badge>
   ));
 
-const summary = (plan: Plan) => {
+const summary = (plan: Plan, backup: boolean) => {
+  if (plan.restore && backup) {
+    return plan.restore.data
+      ? "Back to the files, images and data as they were at this backup. Nothing has changed yet."
+      : "Back to the files and images from this backup; the data stays as it is. Nothing has changed yet.";
+  }
   if (plan.restore) {
     return plan.restore.data
       ? "Back to the files, images and data from before that deploy. Nothing has changed yet."
@@ -153,6 +158,7 @@ const SnapshotChoice = ({
 
 /** What a deploy would do, and the button that does it. */
 export const PlanCard = ({
+  backup = false,
   busy,
   deploying,
   onDeploy,
@@ -160,6 +166,8 @@ export const PlanCard = ({
   plan,
   skipSnapshot,
 }: {
+  /** The restore is of a backup, not the undo of a deploy. */
+  backup?: boolean;
   busy: boolean;
   deploying: boolean;
   onDeploy: () => void;
@@ -176,7 +184,7 @@ export const PlanCard = ({
     <Card>
       <CardHeader>
         <CardTitle>Plan</CardTitle>
-        <CardDescription>{summary(plan)}</CardDescription>
+        <CardDescription>{summary(plan, backup)}</CardDescription>
         <CardAction>
           <Verdict plan={plan} />
         </CardAction>
@@ -238,7 +246,7 @@ export const PlanCard = ({
             ) : (
               <IconRocket data-icon="inline-start" />
             )}
-            {plan.restore ? "Undo" : "Deploy"}
+            {plan.restore ? (backup ? "Restore now" : "Undo") : "Deploy"}
           </Button>
         </CardFooter>
       )}

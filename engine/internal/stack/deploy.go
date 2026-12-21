@@ -25,6 +25,7 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 
+	"github.com/BioHazard786/warpdock/engine/internal/backup"
 	"github.com/BioHazard786/warpdock/engine/internal/guard"
 	"github.com/BioHazard786/warpdock/engine/internal/policy"
 	"github.com/BioHazard786/warpdock/engine/internal/proto"
@@ -46,6 +47,7 @@ var (
 )
 
 type Manager struct {
+	volumes   volumeSizes
 	Guard     *guard.Guard
 	StacksDir string        // one directory per stack
 	DataDir   string        // journals and snapshots
@@ -63,6 +65,12 @@ type Manager struct {
 	gmu  sync.Mutex        // Git state files
 
 	allowFileURLs bool // tests: Git repositories on disk
+
+	Backups *backup.Config    // nil: no backup.yaml, so no backups
+	store   *backup.Store     // nil: no destination off the host
+	bmu     sync.Mutex        // backup state files
+	upmu    sync.Mutex        // one upload at a time
+	jobs    map[string]string // stack → the backup, fetch or drill running for it
 }
 
 type Plan struct {
@@ -114,6 +122,7 @@ type Result struct {
 type journal struct {
 	ID     string `json:"id"`
 	Stack  string `json:"stack"`
+	Dir    string `json:"dir,omitempty"` // the stack's directory then; a copy may be restored under another
 	Phase  string `json:"phase"`
 	Reason string `json:"reason,omitempty"`
 	// SafeReason is Reason with the stack's secrets hidden, for API keys.
@@ -174,6 +183,9 @@ func (offline) DistributionInspect(context.Context, string, client.DistributionI
 func (m *Manager) open(ctx context.Context, stack string, proposed map[string][]byte) (*state, error) {
 	if !policy.StackName.MatchString(stack) {
 		return nil, fmt.Errorf("%q is not a stack name", stack)
+	}
+	if isDrill(stack) {
+		return nil, fmt.Errorf("names starting with %s are Warpdock's restore drills", drillPrefix)
 	}
 	if err := os.MkdirAll(filepath.Join(m.StacksDir, stack), 0o755); err != nil {
 		return nil, err
@@ -266,12 +278,19 @@ func (m *Manager) restoring(stack string, r *Restore) (*restore, error) {
 	if !policy.StackName.MatchString(stack) || !FileName(r.ID) {
 		return nil, fmt.Errorf("no deploy %q of stack %q", r.ID, stack)
 	}
-	dir := filepath.Join(m.DataDir, "snapshots", stack, r.ID)
+	dir := m.snapshotOf(stack, r.ID, r.Data)
 	mf, err := readManifest(dir)
 	if err != nil || mf.Stack != stack {
 		return nil, fmt.Errorf("deploy %s of %s is not in the history", r.ID, stack)
 	}
-	if mf.Outcome != "deployed" {
+	if here := filepath.Join(m.StacksDir, stack); mf.Dir != "" && mf.Dir != here {
+		for i, mt := range mf.Mounts {
+			if rel, err := filepath.Rel(mf.Dir, mt.Name); mt.Kind == "bind" && err == nil && filepath.IsLocal(rel) {
+				mf.Mounts[i].Name = filepath.Join(here, rel)
+			}
+		}
+	}
+	if mf.Outcome != "deployed" && mf.Outcome != outcomeBackedUp {
 		return nil, fmt.Errorf("deploy %s changed nothing (%s), so there is nothing to undo", r.ID, mf.Outcome)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "data")); r.Data && (err != nil || !mf.Data || len(mf.Mounts) == 0) {
@@ -374,6 +393,9 @@ func (m *Manager) plan(ctx context.Context, stack string, st *state, drift bool,
 	}
 	if rs != nil && rs.Data { // what gets replaced must be in the new snapshot first
 		for _, old := range rs.mf.Mounts {
+			if len(st.containers) == 0 && absent(ctx, st.c, old) {
+				continue // a stack restored onto a host it never ran on: nothing is replaced
+			}
 			if !slices.ContainsFunc(p.Snapshot.Mounts, func(mt Mount) bool { return mt.Kind == old.Kind && mt.Name == old.Name }) {
 				why := "is not mounted by the stack now"
 				if i := slices.IndexFunc(p.Snapshot.Skipped, func(s Skipped) bool { return s.Path == old.Name }); i >= 0 {
@@ -383,7 +405,7 @@ func (m *Manager) plan(ctx context.Context, stack string, st *state, drift bool,
 			}
 		}
 	}
-	p.Snapshot.Bytes, p.Snapshot.FreeBytes = size(ctx, st.c, p.Snapshot.Mounts), free(m.DataDir)
+	p.Snapshot.Bytes, p.Snapshot.FreeBytes = m.size(ctx, st.c, p.Snapshot.Mounts), free(m.DataDir)
 
 	h := sha256.New()
 	y, err := st.next.MarshalYAML()
@@ -406,6 +428,16 @@ func (m *Manager) plan(ctx context.Context, stack string, st *state, drift bool,
 	p.Changes, p.Recreate, p.Remove, p.Violations = orEmpty(p.Changes), orEmpty(p.Recreate), orEmpty(p.Remove), orEmpty(p.Violations)
 	p.Snapshot.Mounts, p.Snapshot.Stop, p.Snapshot.Skipped = orEmpty(p.Snapshot.Mounts), orEmpty(p.Snapshot.Stop), orEmpty(p.Snapshot.Skipped)
 	return p, nil
+}
+
+// absent reports that the volume or folder a mount names does not exist here, or is an empty folder.
+func absent(ctx context.Context, c *client.Client, mt Mount) bool {
+	if mt.Kind == "volume" {
+		_, err := c.VolumeInspect(ctx, mt.Name, client.VolumeInspectOptions{})
+		return cerrdefs.IsNotFound(err)
+	}
+	entries, err := os.ReadDir(mt.Name)
+	return errors.Is(err, fs.ErrNotExist) || err == nil && len(entries) == 0
 }
 
 func orEmpty[T any](s []T) []T {
@@ -496,7 +528,7 @@ func (m *Manager) Deploy(ctx context.Context, stack string, proposed map[string]
 	if !opts.SkipSnapshot && p.Snapshot.Bytes > p.Snapshot.FreeBytes {
 		return nil, fmt.Errorf("the snapshot needs %d bytes and %d are free; free some space or deploy without a snapshot", p.Snapshot.Bytes, p.Snapshot.FreeBytes)
 	}
-	j := &journal{ID: time.Now().UTC().Format("20060102T150405.000000"), Stack: stack, Phase: phaseSnapshot, Started: time.Now(),
+	j := &journal{ID: time.Now().UTC().Format("20060102T150405.000000"), Stack: stack, Dir: filepath.Join(m.StacksDir, stack), Phase: phaseSnapshot, Started: time.Now(),
 		Files: map[string]bool{}, Images: map[string]string{}, Digests: map[string]string{}, Gate: p.Recreate, Trigger: trigger, By: opts.By, Changes: p.Changes, Pulled: opts.Update}
 	if rs != nil {
 		j.Undid = rs.ID
@@ -953,7 +985,11 @@ func (m *Manager) restoreData(ctx context.Context, c *client.Client, svc api.Com
 	for i, mt := range mounts {
 		switch mt.Kind {
 		case "volume":
-			if _, err := c.VolumeRemove(ctx, mt.Name, client.VolumeRemoveOptions{Force: true}); err != nil && !strings.Contains(err.Error(), "no such volume") {
+			// One that is gone, or never was here: the guard refuses to remove it, and Create makes it.
+			if absent(ctx, c, mt) {
+				continue
+			}
+			if _, err := c.VolumeRemove(ctx, mt.Name, client.VolumeRemoveOptions{Force: true}); err != nil {
 				return err
 			}
 		case "bind":
@@ -1112,6 +1148,9 @@ func (m *Manager) recoverOne(ctx context.Context, path string) error {
 	}
 	if err := json.Unmarshal(b, &j); err != nil {
 		return err
+	}
+	if j.Trigger == triggerBackup {
+		return m.recoverBackup(ctx, &j)
 	}
 	if j.Phase == phaseSnapshot { // files untouched; some services may be stopped
 		return m.restart(ctx, &j)

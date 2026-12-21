@@ -3,6 +3,7 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,6 +37,7 @@ const usage = `warpdock works with a Warpdock panel through an API key.
   warpdock propose HOST/STACK DIR            send DIR for someone to review and deploy in the panel
   warpdock deploy  HOST/STACK [DIR]          plan, then deploy exactly that plan
   warpdock history HOST/STACK                past deploys
+  warpdock backups HOST/STACK                when the stack was last backed up
   warpdock logs    HOST/STACK CONTAINER [N]  the last N lines of a container's log (default 100)
   warpdock mcp                               MCP server on stdio, for AI assistants (it cannot deploy)
 
@@ -64,7 +66,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, out, er
 	}
 	command, args := args[0], args[1:]
 	arity := map[string][2]int{
-		"stacks": {0, 0}, "mcp": {0, 0}, "history": {1, 1}, "propose": {2, 2},
+		"stacks": {0, 0}, "mcp": {0, 0}, "history": {1, 1}, "backups": {1, 1}, "propose": {2, 2},
 		"pull": {1, 2}, "plan": {1, 2}, "deploy": {1, 2}, "logs": {2, 3},
 	}
 	if n, ok := arity[command]; !ok || len(args) < n[0] || len(args) > n[1] {
@@ -113,6 +115,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, out, er
 		return c.deploy(ctx, at, files, out)
 	case "history":
 		return c.history(ctx, at, out)
+	case "backups":
+		return c.backups(ctx, at, out)
 	default: // logs
 		tail := 100
 		if len(args) == 3 {
@@ -465,6 +469,49 @@ func (c *client) history(ctx context.Context, at string, out io.Writer) error {
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	for _, d := range res.Deploys {
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", d.ID, d.Started, d.Outcome, d.Trigger, d.By, d.Reason)
+	}
+	return w.Flush()
+}
+
+func (c *client) backups(ctx context.Context, at string, out io.Writer) error {
+	var st struct {
+		Configured                                bool
+		Health, Destination, LastBackup, LastCopy string
+		LockDays                                  int
+		Error, CopyError                          string
+		Drill                                     *struct {
+			At string
+			OK bool
+		}
+	}
+	if err := c.call(ctx, "GET", at+"/backups", nil, &st); err != nil {
+		return err
+	}
+	if !st.Configured {
+		fmt.Fprintln(out, "Backups are off: they are set up in /etc/warpdock/backup.yaml on the host.")
+		return nil
+	}
+	copies := "kept on the host only"
+	if st.Destination != "" {
+		copies = st.Destination + ", not locked"
+		if st.LockDays > 0 {
+			copies = fmt.Sprintf("%s, locked for %d days", st.Destination, st.LockDays)
+		}
+	}
+	drill := "never"
+	if st.Drill != nil {
+		drill = "failed " + st.Drill.At
+		if st.Drill.OK {
+			drill = "passed " + st.Drill.At
+		}
+	}
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintf(w, "health\t%s\nlast backup\t%s\nlast copy\t%s\ncopies\t%s\ndrill\t%s\n",
+		st.Health, cmp.Or(st.LastBackup, "never"), cmp.Or(st.LastCopy, "never"), copies, drill)
+	for _, e := range []string{st.Error, st.CopyError} {
+		if e != "" {
+			fmt.Fprintf(w, "error\t%s\n", e)
+		}
 	}
 	return w.Flush()
 }

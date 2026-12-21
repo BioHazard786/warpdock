@@ -96,6 +96,7 @@ const refused = (db: Db, hub: Hub, actor: Actor, agentId: string) => {
   const s = stacksDomain;
   const h = hooksDomain;
   return {
+    backupStatus: () => s.backupStatus(db, hub, actor, at),
     checkGit: () => s.checkGit(db, hub, actor, at),
     containerAction: () =>
       s.containerAction(db, hub, actor, {
@@ -121,6 +122,7 @@ const refused = (db: Db, hub: Hub, actor: Actor, agentId: string) => {
     deleteHook: () => h.deleteHook(db, actor, { ...at, id: "h1" }),
     deployStack: () => s.deployStack(db, hub, actor, { ...at, planHash: "x" }),
     deployStatus: () => s.deployStatus(db, hub, actor, at),
+    fetchCopy: () => s.fetchCopy(db, hub, actor, { ...at, key: "k1" }),
     gitState: () => s.gitState(db, hub, actor, at),
     hostStats: () => agentsDomain.hostStats(db, hub, actor, agentId),
     linkGit: () =>
@@ -131,6 +133,7 @@ const refused = (db: Db, hub: Hub, actor: Actor, agentId: string) => {
         url: "https://example.com/r.git",
       }),
     listAudit: () => auditDomain.listAudit(db, actor),
+    listCopies: () => s.listCopies(db, hub, actor, at),
     listHooks: () => h.listHooks(db, actor, at, "http://p"),
     listProposals: () => s.listProposals(db, hub, actor, at),
     logTail: () => s.logTail(db, hub, actor, { ...at, container: "c" }),
@@ -139,6 +142,8 @@ const refused = (db: Db, hub: Hub, actor: Actor, agentId: string) => {
     pullUpdates: () =>
       s.pullUpdates(db, hub, actor, { ...at, services: ["app"] }),
     rejectProposal: () => s.rejectProposal(db, hub, actor, { ...at, id: "p1" }),
+    runBackup: () => s.runBackup(db, hub, actor, at),
+    runDrill: () => s.runDrill(db, hub, actor, at),
     setUpdatePolicy: () =>
       s.setUpdatePolicy(db, hub, actor, {
         ...at,
@@ -174,6 +179,46 @@ const NOT_FOR_MEMBERS = [
   "listChannels",
   "testChannel",
 ];
+
+describe("backups", () => {
+  it("shows a client that a backup failed, not why", async () => {
+    const { agentId, db, member } = await setup("client");
+    const hub: Hub = {
+      call: async () => ({
+        configured: true,
+        copyError: "s3: bucket wd-prod",
+        drill: { at: "", ok: false, reason: "app: password=hunter2" },
+        error: "tar: /srv/secret",
+        health: "failing",
+      }),
+      ticket: async () => "",
+    };
+    const shown = JSON.stringify(
+      await stacksDomain.backupStatus(db, hub, member, {
+        agentId,
+        stack: "web",
+      })
+    );
+    expect(shown).toContain("failing");
+    expect(shown).not.toMatch(/wd-prod|hunter2|srv/u);
+  });
+
+  it("keeps copies from a member limited to a stack: another host's stack can share its name", async () => {
+    const { agentId, db, limit } = await setup();
+    const actor = await limit(["web"]);
+    const { calls, hub } = fakeHub();
+    const at = { agentId, stack: "web" };
+    await expect(
+      stacksDomain.listCopies(db, hub, actor, at)
+    ).rejects.toThrow(ForbiddenError);
+    await expect(
+      stacksDomain.fetchCopy(db, hub, actor, { ...at, key: "k1" })
+    ).rejects.toThrow(ForbiddenError);
+    expect(calls).toEqual([]);
+    await stacksDomain.runBackup(db, hub, actor, at);
+    expect(calls.map((c) => c.method)).toEqual(["backups.run"]);
+  });
+});
 
 describe("per-stack grants", () => {
   it("refuses a member with no grants everything, calling no host", async () => {

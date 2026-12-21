@@ -579,3 +579,24 @@ func (m *Manager) LogsTail(ctx context.Context, stack, container string, tail in
 	}
 	return strings.Split(text, "\n"), nil
 }
+
+// BackupRedacted is BackupStatus with secrets hidden: its errors and a drill's reason can quote
+// Docker and containers.
+func (m *Manager) BackupRedacted(stack string) (any, error) {
+	st, err := m.BackupStatus(stack)
+	if err != nil {
+		return nil, err
+	}
+	const hidden = "It failed; a person can see why in the panel."
+	for _, msg := range []*string{&st.Error, &st.CopyError, &st.FetchError} {
+		if *msg != "" {
+			*msg = hidden
+		}
+	}
+	if st.Drill != nil && st.Drill.Reason != "" {
+		d := *st.Drill
+		d.Reason = hidden
+		st.Drill = &d
+	}
+	return st, nil
+}

@@ -9,6 +9,7 @@ import { ForbiddenError, NotFoundError } from "@/server/domain/actor";
 import type { Actor } from "@/server/domain/actor";
 import { keyActor } from "@/server/domain/api-keys";
 import {
+  backupStatus,
   createProposal,
   deployStack,
   listProposals,
@@ -58,6 +59,7 @@ const ROUTES: [method: string, path: string, scope: KeyScope, run: Run][] = [
       proposals: await listProposals(db, hub, actor, input),
     }),
   ],
+  ["GET", `${STACK}/backups`, "read", backupStatus],
   ["GET", `${STACK}/logs`, "read", logTail],
   [
     "GET",

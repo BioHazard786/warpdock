@@ -33,7 +33,7 @@ JSON text frames, at most 8 MiB:
 | event | agent → hub | `{"type":"event","event":{"id","kind","stack"?,"container"?,"deploy"?,"text","at"}}` |
 | ack | hub → agent | `{"type":"ack","id":"<event id>"}`, once the event is stored. Until then the agent keeps it on disk and sends it again after reconnecting; the hub stores each `<agent>/<id>` once. |
 
-Event kinds: `deploy.rolled-back`, `deploy.stuck`, `update.deployed`, `update.rolled-back`, `update.skipped`, `update.failed`, `container.unhealthy`, `container.crashing`, `proposal.created`, `git.failed`, `hook.failed` from agents; `host.offline` (gone for 2 minutes) and `host.online` made by the hub.
+Event kinds: `deploy.rolled-back`, `deploy.stuck`, `update.deployed`, `update.rolled-back`, `update.skipped`, `update.failed`, `container.unhealthy`, `container.crashing`, `proposal.created`, `git.failed`, `hook.failed`, `backup.failed`, `backup.skipped`, `backup.stale`, `drill.failed` from agents; `host.offline` (gone for 2 minutes) and `host.online` made by the hub.
 
 While an agent is connected the hub writes `agents.last_seen_at` every 20 s. A newer connection with the same token replaces the older one.
 
@@ -62,6 +62,11 @@ Parameters are checked by the agent; its guard and the host's `policy.yaml` deci
 | `updates.check` | `{"stack"}` | Same, after asking the registries (one lookup per image). |
 | `updates.pull` | `{"stack","services":[…]}` | Same. Pulls the newest image for those services; nothing restarts until the next deploy, whose plan lists them. |
 | `updates.policy` | `{"stack","policy":{"auto","window":"HH:MM-HH:MM","minAge":"24h"}}` | Same. `window` is UTC. With `auto`, the agent checks, pulls and deploys inside the window, once a day, images it has known for `minAge`, unless the stack's files have drifted. |
+| `backups` | `{"stack"}` | `{"configured","health":"off"\|"fresh"\|"stale"\|"failing","destination"?:"s3"\|"folder","lockDays"?,"every"?,"window"?,"running"?:"backup"\|"fetch"\|"drill","lastBackup"?,"lastCopy"?,"pending"?,"outageSeconds"?,"error"?,"copyError"?,"fetched"?:copy,"fetchError"?,"drill"?:{"at","ok","id"?,"reason"?}}`. What `backup.yaml` on the host asks for and how it is going; no method changes it. |
+| `backups.run` | `{"stack","by"?}` | Same, at once; the backup and its upload run in the background. A backup is a snapshot without a deploy: history lists it with trigger `backup` and outcome `backed-up`, and `deploy` with `restore` puts it back. |
+| `backups.copies` | `{"stack"}` | `{"copies":[{"key","host","stack","id","trigger","taken","bytes"}]}`, newest first: the stack's copies in the backup repository, from every host that shares it. |
+| `backups.fetch` | `{"stack","key"}` | As `backups`, at once; the copy downloads in the background and appears as `fetched`. Its `id` then works as `restore.id` in `plan` and `deploy`. |
+| `drill` | `{"stack"}` | As `backups`, at once; the host boots the stack's newest copy as a throwaway project and records the outcome in `drill`. |
 | `action` | `{"stack","op":"start"\|"stop"\|"restart"\|"down"}` | `{}`. `down` keeps volumes. |
 | `container` | `{"container","op":"start"\|"stop"\|"restart"}` | `{}`. Only containers of a stack. |
 
@@ -75,6 +80,7 @@ The web app uses these, never the ones above, for a request made with an API key
 | `plan.redacted` | `{"stack","files"?,"proposal"?}` | As `plan`, secrets hidden; no `restore`. It asks no registry about an image, since a key's files could name one after a secret. |
 | `proposals.redacted`, `proposal.redacted`, `history.redacted` | as without the suffix | As without the suffix, secrets hidden. A rollback's `reason` is the one scrubbed at rollback time. |
 | `deploy.redacted` | `{"stack","files"?,"planHash","skipSnapshot"?,"by"?,"proposal"?}` | As `deploy`, the `reason` or error scrubbed; no `restore`. |
+| `backups.redacted` | `{"stack"}` | As `backups`, with every error text and a drill's `reason` replaced. |
 | `proposals.create` | `{"stack","files","author"}` | The proposal, source `api`. Text files only: no deletes, no env or secret files, none Git owns. |
 | `logs.tail` | `{"stack","container","tail"?:100}` | `{"lines":[…]}`, timestamped, at most 500 lines and 256 KiB, secrets hidden. The container, by name or ID, must be the stack's. |
 
@@ -144,6 +150,7 @@ Public, routed to the hub by the proxy. Web creates the `hooks` row: a random 32
 | `GET /stacks` | read | | `{"hosts":[{"id","name","error","stacks":[…],"containers":[…]}]}` |
 | `GET /stacks/{host}/{stack}/history` | read | | `{"deploys":[…]}` |
 | `GET /stacks/{host}/{stack}/proposals` | read | | `{"proposals":[…]}` |
+| `GET /stacks/{host}/{stack}/backups` | read | | as the agent's `backups.redacted` |
 | `GET /stacks/{host}/{stack}/logs` | read | `?container=&tail=100` | `{"lines":[…]}` |
 | `GET /stacks/{host}/{stack}/files` | propose | | `{"files":{"name":"text"}}` |
 | `GET /stacks/{host}/{stack}/proposals/{id}` | propose | | the proposal and its files |

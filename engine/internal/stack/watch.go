@@ -68,7 +68,7 @@ func (m *Manager) watch(ctx context.Context, w *watcher) error {
 
 func (m *Manager) seen(w *watcher, msg events.Message, now time.Time) {
 	stack, name := msg.Actor.Attributes[policy.ProjectLabel], msg.Actor.Attributes["name"]
-	if stack == "" || stack == m.Self {
+	if stack == "" || stack == m.Self || isDrill(stack) {
 		return
 	}
 	m.mu.Lock()
