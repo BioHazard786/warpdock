@@ -1,0 +1,48 @@
+name: Warpdock
+description: Propose a Compose stack's files to a Warpdock panel for review, or deploy them.
+
+inputs:
+  url:
+    description: The panel's address, like https://dock.example.com
+    required: true
+  key:
+    description: An API key from the panel's Settings page. Keep it in a repository secret.
+    required: true
+  stack:
+    description: The stack as HOST/STACK, like prod/web
+    required: true
+  directory:
+    description: The folder holding the stack's compose.yaml
+    default: "."
+  mode:
+    description: "propose: a person approves it in the panel. deploy: it goes live, with the usual snapshot and rollback."
+    default: propose
+  image:
+    description: The CLI image to run. Pin it to your Warpdock version.
+    default: ghcr.io/biohazard786/warpdock-cli:latest
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        WARPDOCK_URL: ${{ inputs.url }}
+        WARPDOCK_API_KEY: ${{ inputs.key }}
+        STACK: ${{ inputs.stack }}
+        DIRECTORY: ${{ inputs.directory }}
+        MODE: ${{ inputs.mode }}
+        IMAGE: ${{ inputs.image }}
+      run: |
+        case "$MODE" in
+          propose|deploy) ;;
+          *) echo "mode must be propose or deploy" >&2; exit 2 ;;
+        esac
+        dir=$(cd -- "$DIRECTORY" && pwd)
+        # A rollback's reason can quote container output, which must not run as workflow commands.
+        token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+        echo "::stop-commands::$token"
+        status=0
+        docker run --rm --network host --user "$(id -u):$(id -g)" -v "$dir:/stack:ro" \
+          -e WARPDOCK_URL -e WARPDOCK_API_KEY "$IMAGE" "$MODE" "$STACK" /stack || status=$?
+        echo "::$token::"
+        exit "$status"

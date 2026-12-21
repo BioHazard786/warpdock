@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Three targets: web (Bun on Alpine), hub and agent (Go on distroless).
+# Four targets: web (Bun on Alpine), hub, agent and cli (Go on distroless).
 FROM --platform=$BUILDPLATFORM oven/bun:1.4-alpine AS web-build
 WORKDIR /src/web
 COPY web/package.json web/bun.lock ./
@@ -18,7 +18,7 @@ ARG TARGETOS TARGETARCH
 ARG VERSION=dev
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
     -ldflags "-s -w -X github.com/BioHazard786/warpdock/engine/internal/proto.Version=${VERSION}" \
-    -o /out/ ./cmd/warpdock-hub ./cmd/warpdock-agent
+    -o /out/ ./cmd/warpdock-hub ./cmd/warpdock-agent ./cmd/warpdock
 
 FROM oven/bun:1.4-alpine AS web
 WORKDIR /app
@@ -48,6 +48,11 @@ EXPOSE 8080
 # No shell or curl in this image, hence the binary's own -healthcheck flag.
 HEALTHCHECK --interval=15s --timeout=3s CMD ["/warpdock-hub", "-healthcheck"]
 ENTRYPOINT ["/warpdock-hub"]
+
+# The CLI for CI (action.yml) and for running `warpdock mcp` without installing anything.
+FROM gcr.io/distroless/static:nonroot AS cli
+COPY --from=engine-build /out/warpdock /
+ENTRYPOINT ["/warpdock"]
 
 # The agent runs as root: it holds docker.sock (root-equivalent anyway) and writes stack
 # directories that Compose and containers own. What it may ask Docker for is policy.yaml's call.

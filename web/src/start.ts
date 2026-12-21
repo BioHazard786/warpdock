@@ -30,11 +30,14 @@ type BunRequest = Request & {
 };
 
 // Bun closes a response that is silent for 10 s. A plan or deploy waits on the host for minutes
-// (the hub allows 10 and 30) and a busy host is slow to list files, so server functions may stay
-// open; the hub times them out.
+// (the hub allows 10 and 30) and a busy host is slow to list files, so server functions and the API
+// may stay open; the hub times them out.
 const longRequests = createMiddleware().server(
   ({ handlerType, next, request }) => {
-    if (handlerType === "serverFn") {
+    if (
+      handlerType === "serverFn" ||
+      new URL(request.url).pathname.startsWith("/api/v1/")
+    ) {
       (request as BunRequest).runtime?.bun?.server?.timeout(request, 0);
     }
     return next();

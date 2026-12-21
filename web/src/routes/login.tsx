@@ -7,6 +7,7 @@ import { z } from "zod";
 import { AuthCard } from "@/components/auth-card";
 import { OtpField } from "@/components/otp-field";
 import { PasswordInput } from "@/components/password-input";
+import { ProviderSignIn } from "@/components/provider-sign-in";
 import { FormError, LabeledField, SubmitButton } from "@/components/status";
 import { FieldGroup } from "@/components/ui/field";
 import {
@@ -16,7 +17,7 @@ import {
 } from "@/components/ui/input-group";
 import { authClient } from "@/lib/auth-client";
 import { useAction } from "@/lib/use-action";
-import { needsSetupFn } from "@/server/functions/session";
+import { needsSetupFn, oidcNameFn } from "@/server/functions/session";
 
 /** Only same-site paths, so ?redirect= cannot bounce users to another origin. */
 const safeRedirect = (url: unknown) =>
@@ -25,7 +26,8 @@ const safeRedirect = (url: unknown) =>
     : "/";
 
 const LoginPage = () => {
-  const { redirect: to, step } = Route.useSearch();
+  const { error: providerError, redirect: to, step } = Route.useSearch();
+  const providerName = Route.useLoaderData();
   const navigate = useNavigate();
   const { busy, error, run } = useAction();
   const [needsCode, setNeedsCode] = useState(step === "2fa");
@@ -67,7 +69,7 @@ const LoginPage = () => {
         description="Enter the 6-digit code from your authenticator app."
         title="Two-factor authentication"
       >
-        <form onSubmit={verify}>
+        <form method="post" onSubmit={verify}>
           <FieldGroup>
             <LabeledField htmlFor="code" label="Code">
               <OtpField
@@ -88,7 +90,7 @@ const LoginPage = () => {
 
   return (
     <AuthCard title="Sign in">
-      <form onSubmit={signIn}>
+      <form method="post" onSubmit={signIn}>
         <FieldGroup>
           <LabeledField htmlFor="email" label="Email">
             <InputGroup>
@@ -118,12 +120,21 @@ const LoginPage = () => {
           <SubmitButton busy={busy}>Sign in</SubmitButton>
         </FieldGroup>
       </form>
+      {providerName ? (
+        <ProviderSignIn
+          errorCode={providerError}
+          errorPage={`/login?redirect=${encodeURIComponent(to)}`}
+          name={providerName}
+          returnTo={to}
+        />
+      ) : null}
     </AuthCard>
   );
 };
 
 export const Route = createFileRoute("/login")({
   validateSearch: z.object({
+    error: z.string().optional(),
     redirect: z.string().optional().transform(safeRedirect),
     step: z.enum(["2fa"]).optional(),
   }),
@@ -132,6 +143,7 @@ export const Route = createFileRoute("/login")({
       throw redirect({ to: "/setup" });
     }
   },
+  loader: () => oidcNameFn(),
   head: () => ({ meta: [{ title: "Sign in · Warpdock" }] }),
   component: LoginPage,
 });

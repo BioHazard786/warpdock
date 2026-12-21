@@ -16,6 +16,7 @@ describe(visibleNav, () => {
     expect(labels("client")).not.toContain("Audit log");
     expect(labels("client")).not.toContain("Hosts");
     expect(labels("client")).not.toContain("Alerts");
+    expect(labels("client")).not.toContain("Members");
     expect(labels("editor")).toContain("Alerts");
   });
 

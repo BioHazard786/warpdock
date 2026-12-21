@@ -434,3 +434,13 @@ func TestHook(t *testing.T) {
 		t.Error("last_used_at not written")
 	}
 }
+
+// An API key's calls end in ".redacted" and take as long on the host as the panel's.
+func TestTimeoutRedacted(t *testing.T) {
+	h := &Hub{}
+	for _, m := range []string{"deploy", "plan"} {
+		if got, want := h.timeout(m+".redacted"), h.timeout(m); got != want {
+			t.Errorf("%s.redacted: %s, want %s", m, got, want)
+		}
+	}
+}

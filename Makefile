@@ -20,6 +20,7 @@ build:
 	docker build --target web -t ghcr.io/biohazard786/warpdock-web:dev .
 	docker build --target hub -t ghcr.io/biohazard786/warpdock-hub:dev .
 	docker build --target agent -t ghcr.io/biohazard786/warpdock-agent:dev .
+	docker build --target cli -t ghcr.io/biohazard786/warpdock-cli:dev .
 
 up: build
 	WARPDOCK_VERSION=dev docker compose up -d

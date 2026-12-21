@@ -1,10 +1,36 @@
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq, or } from "drizzle-orm";
 
 import { member, organization, user } from "@/db/auth-schema";
 import type { Db } from "@/db/client";
+import { can } from "@/lib/access";
 
 import type { Actor } from "./actor";
 import { loadGrants } from "./grants";
+
+/**
+ * Whether this user may see who else is in the organization a request names: a client may not.
+ * Every organization named is checked, whichever of them the endpoint would go by.
+ */
+export const seesMembers = async (
+  db: Db,
+  userId: string,
+  named: { id?: string | null; slug?: string | null }
+) => {
+  const rows = await db
+    .select({ role: member.role })
+    .from(member)
+    .innerJoin(organization, eq(organization.id, member.organizationId))
+    .where(
+      and(
+        eq(member.userId, userId),
+        or(
+          named.id ? eq(organization.id, named.id) : undefined,
+          named.slug ? eq(organization.slug, named.slug) : undefined
+        )
+      )
+    );
+  return rows.every((r) => can(r.role, { stack: ["logs"] }));
+};
 
 /**
  * Picks the organization a request acts in: the session's active one if the

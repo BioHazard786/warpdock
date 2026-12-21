@@ -3,6 +3,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useState } from "react";
 import type { FormEvent } from "react";
 
+import { ApiKeys } from "@/components/api-keys";
 import { CopyField } from "@/components/copy-field";
 import { EntityAvatar } from "@/components/entity-avatar";
 import { OtpField } from "@/components/otp-field";
@@ -37,6 +38,7 @@ import { toast } from "@/components/ui/toast";
 import { authClient } from "@/lib/auth-client";
 import { sessionQuery } from "@/lib/queries";
 import { useAction } from "@/lib/use-action";
+import { oidcNameFn } from "@/server/functions/session";
 
 const secretOf = (uri: string) => new URL(uri).searchParams.get("secret") ?? "";
 
@@ -91,7 +93,7 @@ const TwoFactor = ({ enabled }: { enabled: boolean }) => {
 
   if (setup) {
     return (
-      <form onSubmit={confirm}>
+      <form method="post" onSubmit={confirm}>
         <FieldGroup>
           <div className="bg-card overflow-hidden rounded-3xl border">
             <div className="flex flex-col gap-6 p-5 sm:flex-row sm:items-center sm:p-6">
@@ -149,7 +151,7 @@ const TwoFactor = ({ enabled }: { enabled: boolean }) => {
     );
   }
   return (
-    <form className="max-w-sm" onSubmit={start}>
+    <form className="max-w-sm" method="post" onSubmit={start}>
       <FieldGroup>
         <LabeledField htmlFor="tf-password" label="Confirm your password">
           <PasswordInput
@@ -175,6 +177,7 @@ const TwoFactor = ({ enabled }: { enabled: boolean }) => {
 
 const SettingsPage = () => {
   const { data: session } = useSuspenseQuery(sessionQuery);
+  const providerName = Route.useLoaderData();
   if (!session) {
     return null;
   }
@@ -197,24 +200,29 @@ const SettingsPage = () => {
           ) : null}
         </Item>
       </Section>
-      <Card>
+      <Card className="mb-10">
         <CardHeader>
           <CardTitle>Two-factor authentication</CardTitle>
           <CardDescription>
             {session.user.twoFactorEnabled
               ? "On. You will be asked for a code at sign-in."
               : "Off."}
+            {providerName
+              ? ` Signing in with ${providerName} does not ask for this code; turn on two-factor there as well.`
+              : null}
           </CardDescription>
         </CardHeader>
         <CardContent>
           <TwoFactor enabled={session.user.twoFactorEnabled} />
         </CardContent>
       </Card>
+      <ApiKeys />
     </>
   );
 };
 
 export const Route = createFileRoute("/_app/settings")({
+  loader: () => oidcNameFn(),
   head: () => ({ meta: [{ title: "Settings · Warpdock" }] }),
   component: SettingsPage,
 });

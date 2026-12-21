@@ -23,6 +23,19 @@ export const localAgentToken = () => {
   return token || undefined;
 };
 export const authSecret = () => required("WARPDOCK_AUTH_SECRET");
+/** Optional: one OIDC provider for sign-in. An issuer needs its client ID and secret. */
+export const oidc = () => {
+  const issuer = process.env.WARPDOCK_OIDC_ISSUER;
+  if (!issuer) {
+    return;
+  }
+  return {
+    clientId: required("WARPDOCK_OIDC_CLIENT_ID"),
+    clientSecret: required("WARPDOCK_OIDC_CLIENT_SECRET"),
+    issuer: issuer.replace(/\/$/u, ""),
+    name: process.env.WARPDOCK_OIDC_NAME || "SSO",
+  };
+};
 /** Where the hub's /internal API listens; never exposed by the reverse proxy. */
 export const hubUrl = () =>
   (

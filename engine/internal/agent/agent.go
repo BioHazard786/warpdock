@@ -60,6 +60,15 @@ type Ops interface {
 	Action(ctx context.Context, stack, op string) error
 	ContainerAction(ctx context.Context, id, op string) error
 	ContainerClient(ctx context.Context, id string) (*client.Client, error)
+	// What API keys get: the stack's secrets hidden.
+	FilesRedacted(stack string) (map[string]string, error)
+	PlanRedacted(ctx context.Context, stack string, files map[string][]byte, proposal string) (any, error)
+	ProposalsRedacted(stack string) (any, error)
+	ProposalRedacted(stack, id string) (any, error)
+	HistoryRedacted(stack string) (any, error)
+	ProposeAPI(stack, author string, files map[string][]byte) (*stack.Proposal, error)
+	LogsTail(ctx context.Context, stack, container string, tail int) ([]string, error)
+	RedactDeploy(stack string, files map[string][]byte, r *stack.Result, err error) (*stack.Result, error)
 }
 
 type Agent struct {
@@ -288,9 +297,10 @@ func (a *Agent) session(ctx context.Context) error {
 
 type params struct {
 	Stack, Container, Op, PlanHash, By string
-	ID, Proposal                       string
+	ID, Proposal, Author               string
 	URL, Branch, Path, Mode, Interval  string
 	Files                              map[string]string
+	Tail                               int
 	SkipSnapshot                       bool
 	Restore                            *stack.Restore
 	Services                           []string
@@ -350,7 +360,16 @@ func (a *Agent) handle(ctx context.Context, f proto.Frame) (any, error) {
 			return a.Ops.PlanRestore(ctx, p.Stack, *p.Restore)
 		}
 		return a.Ops.Plan(ctx, p.Stack, bytesOf(p.Files))
-	case "deploy":
+	case "deploy", "deploy.redacted":
+		redacted := f.Method == "deploy.redacted"
+		if redacted {
+			if p.Restore != nil {
+				return nil, errors.New("an API key deploys files or a proposal, nothing else")
+			}
+			if err := stack.Unmarked(bytesOf(p.Files)); err != nil {
+				return nil, err
+			}
+		}
 		if !a.startDeploy(p.Stack) {
 			return nil, fmt.Errorf("stack %s is already being deployed", p.Stack)
 		}
@@ -359,7 +378,10 @@ func (a *Agent) handle(ctx context.Context, f proto.Frame) (any, error) {
 		if err != nil {
 			st.Error = err.Error()
 		}
-		a.setStatus(p.Stack, st)
+		a.setStatus(p.Stack, st) // as it is: the panel shows it to people
+		if redacted {
+			return a.Ops.RedactDeploy(p.Stack, bytesOf(p.Files), r, err)
+		}
 		return r, err
 	case "deploy.status":
 		a.mu.Lock()
@@ -387,6 +409,30 @@ func (a *Agent) handle(ctx context.Context, f proto.Frame) (any, error) {
 			return nil, errors.New("id is required")
 		}
 		return struct{}{}, a.Ops.Reject(p.Stack, p.ID)
+	// The ".redacted" methods, proposals.create and logs.tail are what API keys use. An agent
+	// from before them answers "unknown method", so a key reads nothing from it.
+	case "files.redacted":
+		files, err := a.Ops.FilesRedacted(p.Stack)
+		return map[string]any{"files": files}, err
+	case "plan.redacted":
+		if p.Restore != nil || (p.Proposal != "" && p.Files != nil) {
+			return nil, errors.New("plan files or a proposal, nothing else")
+		}
+		return a.Ops.PlanRedacted(ctx, p.Stack, bytesOf(p.Files), p.Proposal)
+	case "proposals.redacted":
+		return a.Ops.ProposalsRedacted(p.Stack)
+	case "proposal.redacted":
+		if p.ID == "" {
+			return nil, errors.New("id is required")
+		}
+		return a.Ops.ProposalRedacted(p.Stack, p.ID)
+	case "history.redacted":
+		return a.Ops.HistoryRedacted(p.Stack)
+	case "proposals.create":
+		return a.Ops.ProposeAPI(p.Stack, p.Author, bytesOf(p.Files))
+	case "logs.tail":
+		lines, err := a.Ops.LogsTail(ctx, p.Stack, p.Container, p.Tail)
+		return map[string]any{"lines": lines}, err
 	case "git":
 		return a.Ops.GitState(p.Stack)
 	case "git.link":

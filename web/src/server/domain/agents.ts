@@ -24,7 +24,7 @@ export const agentInput = z.object({
   name: z.string().trim().min(1, "Name is required").max(100),
 });
 
-const hashToken = (token: string) =>
+export const hashToken = (token: string) =>
   createHash("sha256").update(token).digest("hex");
 
 export const listAgents = async (db: Db, actor: Actor) => {

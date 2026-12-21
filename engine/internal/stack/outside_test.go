@@ -26,7 +26,7 @@ func TestOutsideDirsSnapshotLeavesAlone(t *testing.T) {
 
 	ok := outside{
 		stack: "app", stacksDir: at("stacks"), dataDir: at("data"),
-		allow: policy.Allow{Binds: []string{at("srv"), "/etc", "/var"}, SkipSnapshot: []string{at("srv/app/cache")}},
+		allow: policy.Allow{Binds: []string{at("srv"), "/etc", "/var", "/home"}, SkipSnapshot: []string{at("srv/app/cache")}},
 		binds: []policy.Bind{
 			{Container: "app-db-1", Stack: "app", Source: at("srv/app/db")},
 			{Container: "media-1", Stack: "media", Source: at("srv/shared")},
@@ -55,6 +55,8 @@ func TestOutsideDirsSnapshotLeavesAlone(t *testing.T) {
 		"/var":                    "system folder",
 		"/var/run":                "system folder",
 		"/var/lib/docker/volumes": "system folder",
+		"/var/log/nginx":          "system folder",
+		"/home/alice":             "home folder",
 	} {
 		if why := ok.skip(path); !contains(why, want) {
 			t.Errorf("%s: %q, want %q", path, why, want)

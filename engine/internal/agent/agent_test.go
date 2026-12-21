@@ -151,6 +151,34 @@ func (f *fakeOps) GitUnlink(s string) error {
 func (f *fakeOps) ContainerClient(context.Context, string) (*client.Client, error) {
 	return nil, errors.New("no Docker in unit tests")
 }
+func (f *fakeOps) FilesRedacted(s string) (map[string]string, error) {
+	return map[string]string{".env": "A=" + stack.Hidden + "\n"}, nil
+}
+func (f *fakeOps) PlanRedacted(_ context.Context, s string, files map[string][]byte, proposal string) (any, error) {
+	f.record(fmt.Sprintf("plan redacted %s %d %s", s, len(files), proposal))
+	return map[string]string{"hash": "rh"}, nil
+}
+func (f *fakeOps) ProposalsRedacted(s string) (any, error) {
+	return map[string]any{"proposals": []string{"red"}}, nil
+}
+func (f *fakeOps) ProposalRedacted(s, id string) (any, error) {
+	return map[string]string{"id": id}, nil
+}
+func (f *fakeOps) HistoryRedacted(s string) (any, error) {
+	return map[string]any{"deploys": []string{"red"}}, nil
+}
+func (f *fakeOps) ProposeAPI(s, author string, files map[string][]byte) (*stack.Proposal, error) {
+	f.record(fmt.Sprintf("propose %s %s %d", s, author, len(files)))
+	return &stack.Proposal{ID: "p2", Source: "api"}, nil
+}
+func (f *fakeOps) RedactDeploy(s string, _ map[string][]byte, r *stack.Result, err error) (*stack.Result, error) {
+	f.record("redact deploy " + s)
+	return &stack.Result{ID: "safe"}, err
+}
+func (f *fakeOps) LogsTail(_ context.Context, s, container string, tail int) ([]string, error) {
+	f.record(fmt.Sprintf("tail %s %s %d", s, container, tail))
+	return []string{"line"}, nil
+}
 
 func setup(t *testing.T, ops Ops) (*hub.Hub, *httptest.Server) {
 	t.Helper()
@@ -302,6 +330,36 @@ func TestCalls(t *testing.T) {
 	}
 	if _, body := call(t, srv, "deploy.status", `{"stack":"broken"}`); !strings.Contains(body, `"error":"the plan breaks`) {
 		t.Errorf("failed deploy status: %s", body)
+	}
+	// What API keys call.
+	for _, c := range [][3]string{
+		{"files.redacted", `{"stack":"app"}`, `__warpdock_hidden__`},
+		{"plan.redacted", `{"stack":"app","files":{"compose.yaml":"x"}}`, `"hash":"rh"`},
+		{"proposals.redacted", `{"stack":"app"}`, `"proposals":["red"]`},
+		{"proposal.redacted", `{"stack":"app","id":"p1"}`, `"id":"p1"`},
+		{"history.redacted", `{"stack":"app"}`, `"deploys":["red"]`},
+		{"proposals.create", `{"stack":"app","author":"a · k","files":{"compose.yaml":"x"}}`, `"source":"api"`},
+		{"logs.tail", `{"stack":"app","container":"c1","tail":5}`, `{"result":{"lines":["line"]}}`},
+	} {
+		if code, body := call(t, srv, c[0], c[1]); code != 200 || !strings.Contains(body, c[2]) {
+			t.Errorf("%s: %d %s", c[0], code, body)
+		}
+	}
+	if got := strings.Join(ops.calls[len(ops.calls)-3:], "|"); got != "plan redacted app 1 |propose app a · k 1|tail app c1 5" {
+		t.Errorf("key calls: %s", got)
+	}
+	if code, body := call(t, srv, "deploy.redacted", `{"stack":"app","planHash":"h","by":"u1"}`); code != 200 || !strings.Contains(body, `"id":"safe"`) {
+		t.Errorf("deploy.redacted: %d %s", code, body)
+	}
+	for _, params := range []string{`{"stack":"app","restore":{"id":"d0"}}`, `{"stack":"app","files":{"a":"__warpdock_hidden__"}}`} {
+		if code, _ := call(t, srv, "deploy.redacted", params); code != 502 {
+			t.Errorf("deploy.redacted %s: %d", params, code)
+		}
+	}
+	for _, params := range []string{`{"stack":"app","restore":{"id":"d0"}}`, `{"stack":"app","proposal":"p1","files":{}}`} {
+		if code, _ := call(t, srv, "plan.redacted", params); code != 502 {
+			t.Errorf("plan.redacted %s: %d", params, code)
+		}
 	}
 	for _, c := range [][2]string{{"explode", `{}`}, {"files", `{"stack":1}`}} {
 		if code, _ := call(t, srv, c[0], c[1]); code != 502 {

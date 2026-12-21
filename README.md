@@ -13,6 +13,7 @@ A Docker Compose manager for people who run servers for other people. The panel 
 - **The panel can't take the host.** Only the agent touches Docker, through a guard that enforces a root-owned `policy.yaml` on the host. No privileged containers, host mounts or foreign volumes unless the host's admin wrote that line.
 - **Workspaces for clients.** Owners, admins, editors, viewers and read-only clients, invite-only, with two-factor and an audit log.
 - **Live logs** from one container or the whole stack, searchable, with **shells**, deploy output and CPU, memory and network graphs, streamed through the panel.
+- **CLI, GitHub Action and MCP**, on scoped API keys. CI proposes or deploys on a push; an AI assistant can read, plan and propose, with secrets hidden, and a person approves. See [DEPLOY.md](DEPLOY.md#cli-github-action-and-mcp).
 - **Picks up Dockge stacks** as they are: same `/opt/stacks` layout. Stacks started some other way show up read-only.
 
 ## Self-host
@@ -37,7 +38,7 @@ Put a reverse proxy in front, open `https://dock.example.com/setup` (your domain
 
 You need Go 1.27 and Bun. Follow [local development](DEPLOY.md#local-development), then `make dev-web`, `make dev-hub` and `make dev-agent`. `make test` runs the unit tests, `make test-docker` the ones against a real Docker daemon.
 
-Releasing: push a `v*` tag. The web, hub and agent images build themselves.
+Releasing: push a `v*` tag. The web, hub, agent and cli images build themselves.
 
 ## Family
 

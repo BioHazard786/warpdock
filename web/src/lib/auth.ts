@@ -5,6 +5,7 @@ import {
   appBaseUrl,
   authSecret,
   localAgentToken,
+  oidc,
   setupToken,
 } from "@/server/env";
 
@@ -16,6 +17,7 @@ export const auth = createAuth({
   // tanstackStartCookies must stay last in the plugin list.
   extraPlugins: [tanstackStartCookies()],
   localAgentToken: localAgentToken(),
+  oidc: oidc(),
   secret: authSecret(),
   setupToken: setupToken(),
 });

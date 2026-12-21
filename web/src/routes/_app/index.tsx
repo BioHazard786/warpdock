@@ -35,8 +35,9 @@ import {
   ItemTitle,
 } from "@/components/ui/item";
 import { stackStatus } from "@/lib/format";
-import { stacksQuery } from "@/lib/queries";
+import { sessionQuery, stacksQuery } from "@/lib/queries";
 import { useCan } from "@/lib/use-actor";
+import { grantKey } from "@/server/domain/actor";
 import type { StackInfo } from "@/server/domain/stacks";
 
 const STACK_NAME = "[a-z0-9][a-z0-9_\\-]*";
@@ -45,9 +46,22 @@ const STACK_NAME = "[a-z0-9][a-z0-9_\\-]*";
 const NewStack = ({ hosts }: { hosts: { id: string; name: string }[] }) => {
   const navigate = useNavigate();
   const [agentId, setAgentId] = useState(hosts[0]?.id ?? "");
+  const [error, setError] = useState<string>();
+  const { data: session } = useSuspenseQuery(sessionQuery);
+  const grants = session?.actor?.grants;
   const submit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const stack = String(new FormData(e.currentTarget).get("stack"));
+    // A limited member's new stack must be one they were given; say which, not "not found".
+    if (grants && !grants.includes(grantKey(agentId, stack))) {
+      const theirs = grants
+        .filter((g) => g.startsWith(`${agentId}/`))
+        .map((g) => g.slice(agentId.length + 1));
+      setError(
+        `On this host you can only create the stacks you were given: ${theirs.join(", ")}.`
+      );
+      return;
+    }
     navigate({ params: { agentId, stack }, to: "/stacks/$agentId/$stack" });
   };
   return (
@@ -62,20 +76,26 @@ const NewStack = ({ hosts }: { hosts: { id: string; name: string }[] }) => {
               <LabeledField htmlFor="s-host" label="Host">
                 <SimpleSelect
                   id="s-host"
-                  onChange={setAgentId}
+                  onChange={(v) => {
+                    setAgentId(v);
+                    setError(undefined);
+                  }}
                   options={hosts.map((h) => ({ label: h.name, value: h.id }))}
                   value={agentId}
                 />
               </LabeledField>
               <LabeledField
+                error={error}
                 hint="Lowercase letters, digits, - and _"
                 htmlFor="s-name"
                 label="Name"
               >
                 <Input
+                  aria-invalid={error ? true : undefined}
                   className="font-mono"
                   id="s-name"
                   name="stack"
+                  onChange={() => setError(undefined)}
                   pattern={STACK_NAME}
                   placeholder="wordpress"
                   required

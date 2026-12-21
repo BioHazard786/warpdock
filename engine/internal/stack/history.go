@@ -34,19 +34,21 @@ type manifest struct {
 
 // Entry is one deploy in a stack's history.
 type Entry struct {
-	ID       string    `json:"id"`
-	Outcome  string    `json:"outcome"`
-	Reason   string    `json:"reason,omitempty"`
-	Trigger  string    `json:"trigger"`
-	By       string    `json:"by,omitempty"`
-	Started  time.Time `json:"started"`
-	Finished time.Time `json:"finished"`
-	Changes  []Change  `json:"changes"`
-	Files    []string  `json:"files"` // the files the deploy wrote
-	Data     bool      `json:"data"`  // the data from before the deploy is still on the host
-	Commit   string    `json:"commit,omitempty"`
-	Message  string    `json:"message,omitempty"`
-	Proposal string    `json:"proposal,omitempty"`
+	ID      string `json:"id"`
+	Outcome string `json:"outcome"`
+	Reason  string `json:"reason,omitempty"`
+	// SafeReason is Reason with the stack's secrets hidden; HistoryRedacted shows it instead.
+	SafeReason string    `json:"-"`
+	Trigger    string    `json:"trigger"`
+	By         string    `json:"by,omitempty"`
+	Started    time.Time `json:"started"`
+	Finished   time.Time `json:"finished"`
+	Changes    []Change  `json:"changes"`
+	Files      []string  `json:"files"` // the files the deploy wrote
+	Data       bool      `json:"data"`  // the data from before the deploy is still on the host
+	Commit     string    `json:"commit,omitempty"`
+	Message    string    `json:"message,omitempty"`
+	Proposal   string    `json:"proposal,omitempty"`
 }
 
 // History lists a stack's deploys, newest first. Snapshots without a manifest (made before
@@ -69,7 +71,7 @@ func (m *Manager) History(stack string) ([]Entry, error) {
 		if err != nil {
 			continue
 		}
-		e := Entry{ID: mf.ID, Outcome: mf.Outcome, Reason: mf.Reason, Trigger: mf.Trigger, By: mf.By,
+		e := Entry{ID: mf.ID, Outcome: mf.Outcome, Reason: mf.Reason, SafeReason: mf.SafeReason, Trigger: mf.Trigger, By: mf.By,
 			Started: mf.Started, Finished: mf.Finished, Changes: orEmpty(mf.Changes), Files: []string{},
 			Commit: mf.Commit, Message: mf.Message, Proposal: mf.Proposal}
 		for name := range mf.Files {

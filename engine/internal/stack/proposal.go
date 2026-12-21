@@ -26,7 +26,7 @@ const (
 
 type Proposal struct {
 	ID      string    `json:"id"`
-	Source  string    `json:"source"` // git or hook
+	Source  string    `json:"source"` // git, hook or api
 	Commit  string    `json:"commit,omitempty"`
 	Message string    `json:"message,omitempty"` // the commit's first line
 	Author  string    `json:"author,omitempty"`
@@ -37,6 +37,8 @@ type Proposal struct {
 	Pulled  map[string]string `json:"pulled,omitempty"`
 	Outcome string            `json:"outcome,omitempty"` // a deploy of it rolled back
 	Reason  string            `json:"reason,omitempty"`
+	// SafeReason is Reason with the stack's secrets hidden, for API keys.
+	SafeReason string `json:"safeReason,omitempty"`
 }
 
 // ProposalDetail is a proposal with its text files; Binary names the others.
@@ -63,7 +65,7 @@ func (m *Manager) proposalDir(stack, id string) (string, error) {
 }
 
 // Propose stores files (nil: delete) as a proposal. It replaces the waiting one from the same
-// source, and the stack keeps at most maxProposals.
+// source (for API keys, the same author's), and the stack keeps at most maxProposals.
 func (m *Manager) Propose(stack string, p Proposal, files map[string][]byte) (*Proposal, error) {
 	return m.propose(stack, p, files, true)
 }
@@ -73,10 +75,11 @@ func (m *Manager) propose(stack string, p Proposal, files map[string][]byte, tel
 	if !policy.StackName.MatchString(stack) {
 		return nil, fmt.Errorf("%q is not a stack name", stack)
 	}
-	if p.Source != "git" && p.Source != "hook" {
+	if p.Source != "git" && p.Source != "hook" && p.Source != "api" {
 		return nil, fmt.Errorf("unknown proposal source %q", p.Source)
 	}
 	p.ID, p.Created, p.Files, p.Deletes, p.Outcome, p.Reason = time.Now().UTC().Format("20060102T150405.000000"), time.Now().UTC(), []string{}, nil, "", ""
+	p.SafeReason = ""
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		if !FilePath(name) {
 			return nil, fmt.Errorf("%q is not a file name inside the stack directory", name)
@@ -113,11 +116,16 @@ func (m *Manager) propose(stack string, p Proposal, files map[string][]byte, tel
 		return nil, err
 	}
 	for i, o := range old {
-		if o.Source == p.Source || i >= maxProposals-1 {
+		// Keys never push out what Git or a hook left waiting.
+		if (o.Source == p.Source && (p.Source != "api" || o.Author == p.Author)) ||
+			(i >= maxProposals-1 && (p.Source != "api" || o.Source == "api")) {
 			os.RemoveAll(filepath.Join(base, o.ID))
 		}
 	}
 	what := "A deploy hook pulled new images for " + stack
+	if p.Source == "api" {
+		what = fmt.Sprintf("A change to %s from %s", stack, p.Author)
+	}
 	if p.Source == "git" {
 		what = fmt.Sprintf("Commit %.7s for %s", p.Commit, stack)
 		if p.Message != "" {
@@ -136,7 +144,7 @@ func (m *Manager) PlanProposal(ctx context.Context, stack, id string) (*Plan, er
 	if err != nil {
 		return nil, err
 	}
-	return m.planFiles(ctx, stack, files)
+	return m.planFiles(ctx, stack, files, false)
 }
 
 // Proposals lists a stack's waiting proposals, newest first.
@@ -247,7 +255,7 @@ func (m *Manager) settle(j *journal, outcome string) {
 		os.RemoveAll(dir)
 		return
 	}
-	p.Outcome, p.Reason = outcome, j.Reason
+	p.Outcome, p.Reason, p.SafeReason = outcome, j.Reason, j.SafeReason
 	if b, err := json.Marshal(p); err == nil {
 		err = writeSync(filepath.Join(dir, proposalFile), b)
 		if err != nil {

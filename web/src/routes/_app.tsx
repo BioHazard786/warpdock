@@ -6,7 +6,11 @@ import {
   IconSelector,
   IconSettings,
 } from "@tabler/icons-react";
-import { useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
+import {
+  useQuery,
+  useQueryClient,
+  useSuspenseQuery,
+} from "@tanstack/react-query";
 import {
   Link,
   Outlet,
@@ -287,6 +291,35 @@ const NavMenu = ({
   );
 };
 
+/** Someone who signed up through the provider from /login still has their invitation to accept. */
+const NoWorkspace = () => {
+  const { data: invitationId } = useQuery({
+    queryFn: async () => {
+      const res = await authClient.organization.listUserInvitations();
+      const open = res.data?.find(
+        (i) => i.status === "pending" && new Date(i.expiresAt) > new Date()
+      );
+      return open?.id ?? null;
+    },
+    queryKey: ["my-invitation"],
+  });
+  return (
+    <EmptyState icon={IconMoodPlus} title="No workspace yet">
+      {invitationId ? (
+        <Link
+          className="underline"
+          params={{ id: invitationId }}
+          to="/invite/$id"
+        >
+          You have an invitation. Open it to join.
+        </Link>
+      ) : (
+        "You are not a member of any workspace. Ask an admin to invite you."
+      )}
+    </EmptyState>
+  );
+};
+
 const AppLayout = () => {
   const { data: session } = useSuspenseQuery(sessionQuery);
   const router = useRouter();
@@ -362,12 +395,7 @@ const AppLayout = () => {
                 <CreateWorkspace onDone={refresh} />
               </section>
             ) : null}
-            {!(creating || actor) && !user.isAdmin ? (
-              <EmptyState icon={IconMoodPlus} title="No workspace yet">
-                You are not a member of any workspace. Ask an admin to invite
-                you.
-              </EmptyState>
-            ) : null}
+            {!(creating || actor) && !user.isAdmin ? <NoWorkspace /> : null}
             {actor && !creating ? (
               // Keyed: another workspace starts with fresh page state.
               <Fragment key={actor.orgId}>

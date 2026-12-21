@@ -57,6 +57,7 @@ import type { OrgRole } from "@/lib/access";
 import { authClient } from "@/lib/auth-client";
 import { limitsQuery, sessionQuery } from "@/lib/queries";
 import { useCan } from "@/lib/use-actor";
+import { ForbiddenError } from "@/server/domain/actor";
 import { setLimitFn } from "@/server/functions/grants";
 
 const ROLE_HELP: Record<OrgRole, string> = {
@@ -428,6 +429,12 @@ const MembersPage = () => {
 };
 
 export const Route = createFileRoute("/_app/members")({
+  beforeLoad: ({ context }) => {
+    // The server refuses the list too (auth-factory); this says so instead of showing none.
+    if (!can(context.actor?.role ?? "", { stack: ["logs"] })) {
+      throw new ForbiddenError();
+    }
+  },
   head: () => ({ meta: [{ title: "Members · Warpdock" }] }),
   component: MembersPage,
 });

@@ -111,6 +111,13 @@ const refused = (db: Db, hub: Hub, actor: Actor, agentId: string) => {
         "k".repeat(32),
         "http://p"
       ),
+    createProposal: () =>
+      s.createProposal(
+        db,
+        hub,
+        { ...actor, key: { email: "a@example.com", name: "ci" } },
+        { ...at, files: {} }
+      ),
     deleteHook: () => h.deleteHook(db, actor, { ...at, id: "h1" }),
     deployStack: () => s.deployStack(db, hub, actor, { ...at, planHash: "x" }),
     deployStatus: () => s.deployStatus(db, hub, actor, at),
@@ -126,6 +133,7 @@ const refused = (db: Db, hub: Hub, actor: Actor, agentId: string) => {
     listAudit: () => auditDomain.listAudit(db, actor),
     listHooks: () => h.listHooks(db, actor, at, "http://p"),
     listProposals: () => s.listProposals(db, hub, actor, at),
+    logTail: () => s.logTail(db, hub, actor, { ...at, container: "c" }),
     planStack: () => s.planStack(db, hub, actor, at),
     proposalDetail: () => s.proposalDetail(db, hub, actor, { ...at, id: "p1" }),
     pullUpdates: () =>
@@ -156,6 +164,7 @@ const FILTERED = ["listStacks", "listAgents", "listEvents"];
 const NOT_FOR_MEMBERS = [
   "createAgent",
   "deleteAgent",
+  "hashToken",
   "registerLocalAgent",
   "ownedAgent",
   "ownedStack",

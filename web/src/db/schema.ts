@@ -10,7 +10,7 @@ import {
   text,
 } from "drizzle-orm/sqlite-core";
 
-import { organization, user } from "./auth-schema";
+import { member, organization, user } from "./auth-schema";
 
 /** JSON stored in text columns; typed so server functions can serialise it. */
 export type Json =
@@ -50,6 +50,30 @@ export const agents = sqliteTable(
     tokenHash: text("token_hash").notNull().unique(),
   },
   (t) => [index("agents_org_idx").on(t.organizationId)]
+);
+
+export const KEY_SCOPES = ["read", "propose", "deploy"] as const;
+export type KeyScope = (typeof KEY_SCOPES)[number];
+
+/**
+ * A member's key for the API: it is that member, narrowed by its scope, and goes when they do.
+ * Shown once; only its SHA-256 (hex) is stored.
+ */
+export const apiKeys = sqliteTable(
+  "api_keys",
+  {
+    createdAt: createdAt(),
+    expiresAt: integer("expires_at", { mode: "timestamp_ms" }),
+    id: id(),
+    lastUsedAt: integer("last_used_at", { mode: "timestamp_ms" }),
+    memberId: text("member_id")
+      .notNull()
+      .references(() => member.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    scope: text("scope", { enum: KEY_SCOPES }).notNull(),
+    tokenHash: text("token_hash").notNull().unique(),
+  },
+  (t) => [index("api_keys_member_idx").on(t.memberId)]
 );
 
 export const auditLog = sqliteTable(

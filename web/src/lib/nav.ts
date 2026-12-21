@@ -36,7 +36,15 @@ export const NAV = [
     group: "Workspace",
     tint: "text-chart-3",
     items: [
-      { icon: IconUsers, key: "U", label: "Members", to: "/members" },
+      {
+        // Not for clients: they see their stacks, not who else is here.
+        action: "logs",
+        icon: IconUsers,
+        key: "U",
+        label: "Members",
+        perm: "stack",
+        to: "/members",
+      },
       {
         icon: IconHistory,
         key: "L",

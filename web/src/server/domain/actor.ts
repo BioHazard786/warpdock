@@ -5,6 +5,8 @@ import type { Permissions } from "@/lib/access";
 export interface Actor {
   /** null: every stack. Otherwise only these, as "agentId/stack". */
   grants: string[] | null;
+  /** Set when the request came with one of this member's API keys. */
+  key?: { email: string; name: string };
   orgId: string;
   role: string;
   userId: string;
@@ -16,6 +18,10 @@ export class ForbiddenError extends Error {
     this.name = "ForbiddenError";
   }
 }
+
+/** A refusal as the browser gets it: a server function's error arrives with its message only. */
+export const isForbidden = (error: unknown) =>
+  error instanceof Error && error.message.startsWith("You do not have ");
 
 export class NotFoundError extends Error {
   constructor(message = "Not found.") {

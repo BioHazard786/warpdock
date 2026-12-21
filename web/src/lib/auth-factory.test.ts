@@ -97,6 +97,54 @@ describe("sign-up gating through Better Auth", () => {
     expect((res.user as { role?: string }).role).toBe("user");
   });
 
+  it("shows a client nobody else in the workspace", async () => {
+    const { auth, signUp } = setup();
+    const owner = await signUp("owner@x.com");
+    const org = await auth.api.createOrganization({
+      body: { name: "Acme", slug: "acme" },
+      headers: owner.session,
+    });
+    const organizationId = org?.id ?? "";
+    const join = async (email: string, role: "client" | "editor") => {
+      const inv = await auth.api.createInvitation({
+        body: { email, organizationId, role },
+        headers: owner.session,
+      });
+      const { session } = await signUp(email, { [INVITATION_HEADER]: inv.id });
+      await auth.api.acceptInvitation({
+        body: { invitationId: inv.id },
+        headers: session,
+      });
+      return session;
+    };
+    const client = await join("client@x.com", "client");
+    const editor = await join("editor@x.com", "editor");
+
+    for (const query of [
+      {},
+      { organizationId },
+      { organizationSlug: "acme" },
+      // The slug wins over the ID on some endpoints; neither may get around the check.
+      { organizationId: "nowhere", organizationSlug: "acme" },
+    ]) {
+      await expect(
+        auth.api.getFullOrganization({ headers: client, query })
+      ).rejects.toThrow(/permission/u);
+      await expect(
+        auth.api.listMembers({ headers: client, query })
+      ).rejects.toThrow(/permission/u);
+    }
+    await expect(
+      auth.api.listInvitations({ headers: client, query: { organizationId } })
+    ).rejects.toThrow(/permission/u);
+    await expect(
+      auth.api.getFullOrganization({
+        headers: editor,
+        query: { organizationId },
+      })
+    ).resolves.toMatchObject({ name: "Acme" });
+  });
+
   it("only lets the instance admin create organizations", async () => {
     const { auth, signUp } = setup();
     const owner = await signUp("owner@x.com");

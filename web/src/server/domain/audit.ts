@@ -18,7 +18,7 @@ export const recordAudit = async (
   await db.insert(auditLog).values({
     action,
     actorId: actor.userId,
-    meta,
+    meta: actor.key ? { ...meta, key: actor.key.name } : meta,
     organizationId: actor.orgId,
     target,
   });

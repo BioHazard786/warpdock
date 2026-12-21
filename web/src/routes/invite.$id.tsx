@@ -1,9 +1,11 @@
 import { IconMail } from "@tabler/icons-react";
 import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import type { FormEvent } from "react";
+import { z } from "zod";
 
 import { AuthCard } from "@/components/auth-card";
 import { PasswordInput } from "@/components/password-input";
+import { ProviderSignIn } from "@/components/provider-sign-in";
 import { FormError, LabeledField, SubmitButton } from "@/components/status";
 import { Button } from "@/components/ui/button";
 import { FieldGroup } from "@/components/ui/field";
@@ -16,9 +18,12 @@ import {
 import { authClient } from "@/lib/auth-client";
 import { INVITATION_HEADER } from "@/lib/auth-headers";
 import { useAction } from "@/lib/use-action";
+import { oidcNameFn } from "@/server/functions/session";
 
 const InvitePage = () => {
   const { id } = Route.useParams();
+  const { error: providerError } = Route.useSearch();
+  const providerName = Route.useLoaderData();
   const navigate = useNavigate();
   const session = authClient.useSession();
   const { busy, error, run } = useAction();
@@ -75,7 +80,7 @@ const InvitePage = () => {
       description="Create your account to join. Use the email address the invitation was sent to."
       title="You're invited"
     >
-      <form onSubmit={signUpAndAccept}>
+      <form method="post" onSubmit={signUpAndAccept}>
         <FieldGroup>
           <LabeledField htmlFor="name" label="Your name">
             <Input autoComplete="name" id="name" name="name" required />
@@ -121,11 +126,21 @@ const InvitePage = () => {
           </p>
         </FieldGroup>
       </form>
+      {providerName ? (
+        <ProviderSignIn
+          errorCode={providerError}
+          errorPage={`/invite/${id}`}
+          name={providerName}
+          returnTo={`/invite/${id}`}
+        />
+      ) : null}
     </AuthCard>
   );
 };
 
 export const Route = createFileRoute("/invite/$id")({
+  validateSearch: z.object({ error: z.string().optional() }),
+  loader: () => oidcNameFn(),
   head: () => ({ meta: [{ title: "Invitation · Warpdock" }] }),
   component: InvitePage,
 });

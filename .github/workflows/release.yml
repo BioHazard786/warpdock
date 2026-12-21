@@ -15,7 +15,7 @@ jobs:
       packages: write
     strategy:
       matrix:
-        image: [web, hub, agent]
+        image: [web, hub, agent, cli]
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3

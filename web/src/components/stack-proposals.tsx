@@ -1,5 +1,6 @@
 import {
   IconGitCommit,
+  IconKey,
   IconListDetails,
   IconRefreshDot,
   IconX,
@@ -118,11 +119,18 @@ const FileDiff = ({
   </CodeBlock>
 );
 
-const title = (p: Proposal) =>
+const title = (p: Proposal) => {
+  if (p.source === "api") {
+    return "A change from an API key is waiting for approval";
+  }
+  if (p.source === "hook") {
+    return "A deploy hook pulled new images, waiting for approval";
+  }
   // Clients are not told which commit.
-  p.source === "git"
-    ? `${p.commit ? `Commit ${p.commit.slice(0, 7)}` : "A change"} is waiting for approval`
-    : "A deploy hook pulled new images, waiting for approval";
+  return `${p.commit ? `Commit ${p.commit.slice(0, 7)}` : "A change"} is waiting for approval`;
+};
+
+const ICONS = { api: IconKey, git: IconGitCommit, hook: IconRefreshDot };
 
 /** Each file the proposal changes, as a diff against what the stack has now. */
 const ProposalFiles = ({
@@ -292,45 +300,48 @@ export const StackProposals = ({
   }
   return (
     <div className="mb-4 flex flex-col gap-3">
-      {data.map((p) => (
-        <div className="flex flex-col gap-3" key={p.id}>
-          <Alert>
-            {p.source === "git" ? <IconGitCommit /> : <IconRefreshDot />}
-            <AlertTitle>{title(p)}</AlertTitle>
-            <AlertDescription className="flex flex-col items-start gap-0.5">
-              {p.message ? (
-                <span className="font-medium">{p.message}</span>
-              ) : null}
-              <span>
-                {p.author ? `${p.author}, ` : ""}
-                {relativeTime(new Date(p.created))}
-              </span>
-              {p.outcome === "rolled-back" ? (
-                <span>Its last deploy was rolled back: {p.reason}</span>
-              ) : null}
-              {canDeploy ? (
-                <Button
-                  aria-expanded={open === p.id}
-                  className="mt-1 w-fit"
-                  onClick={() => setOpen(open === p.id ? undefined : p.id)}
-                  size="sm"
-                  variant="outline"
-                >
-                  {open === p.id ? "Close" : "Review"}
-                </Button>
-              ) : null}
-            </AlertDescription>
-          </Alert>
-          {open === p.id ? (
-            <Review
-              agentId={agentId}
-              onDone={() => setOpen(undefined)}
-              proposal={p}
-              stack={stack}
-            />
-          ) : null}
-        </div>
-      ))}
+      {data.map((p) => {
+        const Icon = ICONS[p.source];
+        return (
+          <div className="flex flex-col gap-3" key={p.id}>
+            <Alert>
+              <Icon />
+              <AlertTitle>{title(p)}</AlertTitle>
+              <AlertDescription className="flex flex-col items-start gap-0.5">
+                {p.message ? (
+                  <span className="font-medium">{p.message}</span>
+                ) : null}
+                <span>
+                  {p.author ? `${p.author}, ` : ""}
+                  {relativeTime(new Date(p.created))}
+                </span>
+                {p.outcome === "rolled-back" ? (
+                  <span>Its last deploy was rolled back: {p.reason}</span>
+                ) : null}
+                {canDeploy ? (
+                  <Button
+                    aria-expanded={open === p.id}
+                    className="mt-1 w-fit"
+                    onClick={() => setOpen(open === p.id ? undefined : p.id)}
+                    size="sm"
+                    variant="outline"
+                  >
+                    {open === p.id ? "Close" : "Review"}
+                  </Button>
+                ) : null}
+              </AlertDescription>
+            </Alert>
+            {open === p.id ? (
+              <Review
+                agentId={agentId}
+                onDone={() => setOpen(undefined)}
+                proposal={p}
+                stack={stack}
+              />
+            ) : null}
+          </div>
+        );
+      })}
     </div>
   );
 };

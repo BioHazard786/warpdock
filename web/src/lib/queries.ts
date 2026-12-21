@@ -3,6 +3,7 @@ import { queryOptions } from "@tanstack/react-query";
 import { listAuditFn } from "@/server/functions/admin";
 import { hostStatsFn, listAgentsFn } from "@/server/functions/agents";
 import { listChannelsFn, listEventsFn } from "@/server/functions/alerts";
+import { listKeysFn } from "@/server/functions/api-keys";
 import { listLimitsFn } from "@/server/functions/grants";
 import { listHooksFn } from "@/server/functions/hooks";
 import { getSessionFn } from "@/server/functions/session";
@@ -106,6 +107,11 @@ export const eventsQuery = queryOptions({
 export const channelsQuery = queryOptions({
   queryFn: () => listChannelsFn(),
   queryKey: ["channels"],
+});
+
+export const keysQuery = queryOptions({
+  queryFn: () => listKeysFn(),
+  queryKey: ["api-keys"],
 });
 
 export const auditQuery = queryOptions({

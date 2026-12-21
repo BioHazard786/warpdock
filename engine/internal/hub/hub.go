@@ -428,6 +428,7 @@ func (h *Hub) listAgents(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (h *Hub) timeout(method string) time.Duration {
+	method = strings.TrimSuffix(method, ".redacted") // an API key's call takes as long
 	switch {
 	case h.CallTimeout > 0:
 		return h.CallTimeout

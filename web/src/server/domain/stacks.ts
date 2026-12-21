@@ -133,7 +133,7 @@ export interface Proposal {
   /** Set once a deploy of it rolled back; it stays until replaced or rejected. */
   outcome?: DeployOutcome;
   reason?: string;
-  source: "git" | "hook";
+  source: "api" | "git" | "hook";
 }
 export interface ProposalDetail extends Omit<Proposal, "files"> {
   /** Files that are not UTF-8 text, by name only. */
@@ -248,6 +248,13 @@ export const streamInput = z.discriminatedUnion("method", [
 ]);
 
 /**
+ * API keys get the agent's redacted answers. An agent from before keys knows none of these methods,
+ * so it refuses them rather than answer with secrets.
+ */
+const hostMethod = (actor: Actor, name: string) =>
+  actor.key ? `${name}.redacted` : name;
+
+/**
  * Runs a change on a host and records it whatever happens: a call that fails or times out
  * here may still have gone through on the host.
  */
@@ -320,7 +327,9 @@ export const stackFiles = async (
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, stack } = target.parse(input);
   await ownedStack(db, actor, agentId, stack);
-  const res = (await hub.call(agentId, "files", { stack })) as {
+  const res = (await hub.call(agentId, hostMethod(actor, "files"), {
+    stack,
+  })) as {
     files: Record<string, string>;
   };
   return res.files;
@@ -335,7 +344,7 @@ export const planStack = async (
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, ...params } = planInput.parse(input);
   await ownedStack(db, actor, agentId, params.stack);
-  return (await hub.call(agentId, "plan", params)) as Plan;
+  return (await hub.call(agentId, hostMethod(actor, "plan"), params)) as Plan;
 };
 
 export const deployStack = async (
@@ -354,7 +363,7 @@ export const deployStack = async (
     params.restore ? "stack.restore" : action,
     `${host.name}/${params.stack}`,
     () =>
-      hub.call(agentId, "deploy", {
+      hub.call(agentId, hostMethod(actor, "deploy"), {
         ...params,
         by: actor.userId,
       }) as Promise<DeployResult>,
@@ -445,7 +454,9 @@ export const listProposals = async (
   requirePermission(actor, { stack: ["read"] });
   const { agentId, stack } = target.parse(input);
   await ownedStack(db, actor, agentId, stack);
-  const res = (await hub.call(agentId, "proposals", { stack })) as {
+  const res = (await hub.call(agentId, hostMethod(actor, "proposals"), {
+    stack,
+  })) as {
     proposals: Proposal[];
   };
   // A client sees that something waits, not the team's commit messages and names.
@@ -466,7 +477,59 @@ export const proposalDetail = async (
   requirePermission(actor, { stack: ["deploy"] });
   const { agentId, ...params } = proposalInput.parse(input);
   await ownedStack(db, actor, agentId, params.stack);
-  return (await hub.call(agentId, "proposal", params)) as ProposalDetail;
+  return (await hub.call(
+    agentId,
+    hostMethod(actor, "proposal"),
+    params
+  )) as ProposalDetail;
+};
+
+const createInput = target.extend({ files: files.unwrap() });
+
+/** An API key's files, waiting on the host for a person to deploy or reject. */
+export const createProposal = async (
+  db: Db,
+  hub: Hub,
+  actor: Actor,
+  input: unknown
+) => {
+  requirePermission(actor, { stack: ["deploy"] });
+  const { key } = actor;
+  if (!key) {
+    throw new ForbiddenError();
+  }
+  const { agentId, ...params } = createInput.parse(input);
+  const host = await ownedStack(db, actor, agentId, params.stack);
+  return audited(
+    db,
+    actor,
+    "stack.propose",
+    `${host.name}/${params.stack}`,
+    () =>
+      hub.call(agentId, "proposals.create", {
+        ...params,
+        author: `${key.email} · ${key.name}`,
+      }) as Promise<Proposal>,
+    (res) => ({ proposal: res.id })
+  );
+};
+
+const tailInput = target.extend({
+  container: z.string().min(1),
+  tail: z.coerce.number().int().min(1).max(500).default(100),
+});
+
+/** The last lines of a container's log for an API key, the stack's secrets hidden by the host. */
+export const logTail = async (
+  db: Db,
+  hub: Hub,
+  actor: Actor,
+  input: unknown
+) => {
+  requirePermission(actor, { stack: ["logs"] });
+  const { agentId, ...params } = tailInput.parse(input);
+  await ownedStack(db, actor, agentId, params.stack);
+  return (await hub.call(agentId, "logs.tail", params)) as { lines: string[] };
 };
 
 export const rejectProposal = async (
@@ -519,7 +582,9 @@ export const stackHistory = async (
   requirePermission(actor, { stack: ["logs"] });
   const { agentId, stack } = target.parse(input);
   await ownedStack(db, actor, agentId, stack);
-  const { deploys } = (await hub.call(agentId, "history", { stack })) as {
+  const { deploys } = (await hub.call(agentId, hostMethod(actor, "history"), {
+    stack,
+  })) as {
     deploys: HistoryEntry[];
   };
   const ids = [...new Set(deploys.flatMap((d) => (d.by ? [d.by] : [])))];

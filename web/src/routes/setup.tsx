@@ -56,7 +56,7 @@ const SetupPage = () => {
       description="Create the admin account for this Warpdock instance."
       title="Welcome"
     >
-      <form onSubmit={submit}>
+      <form method="post" onSubmit={submit}>
         <FieldGroup>
           <LabeledField htmlFor="name" label="Your name">
             <Input autoComplete="name" id="name" name="name" required />

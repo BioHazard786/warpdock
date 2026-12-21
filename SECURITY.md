@@ -45,11 +45,28 @@ Every server call resolves the caller's workspace and role on the server. A work
 
 A member can be limited to some stacks. The web app checks this on every call, and a test fails if a new function is added without the check. What makes it a boundary for someone who may deploy is the host's default policy: a compose file cannot use another stack's volumes, networks, namespaces, containers or directory. That stops holding for a stack `policy.yaml` gives more rights (the panel marks those), across a network the policy shares between stacks, and for private images the host is logged in to. The limit lives in the panel: unlike the policy, a compromised panel ignores it.
 
+### API keys
+
+A key is its member, narrowed by a scope (`read`, `propose`, `deploy`); it is 32 random bytes, shown once, stored as SHA-256, and dies with the membership. It is used by scripts and CI, so it is treated as more likely to leak than a session: it opens no shell, takes no stack down, and reaches no hosts, members, channels or grants. It signs in without two-factor authentication by design.
+
+Keys get the agent's redacted answers. The values in env files and Compose secret files are hidden, in those files and wherever else they appear, and a key's plan asks no registry about an image, so a file that names an image after a secret leaks nothing. What this does **not** hide:
+
+- secrets typed into `compose.yaml` or any file that is not an env or secret file,
+- values shorter than 4 characters, and `true` and `false`,
+- a secret a container prints to its log in another form (encoded, split, part of it),
+- anything from a **`deploy`** key: whoever can deploy can run a container that prints or sends any file of the stack. Give CI `propose` unless it has to deploy.
+
+The CLI, the GitHub Action and `warpdock mcp` are clients of this API and add no rights of their own. They refuse to send a key over plain HTTP (except to localhost) or along a redirect, and a folder is sent without following symlinks, so a repository cannot make CI upload a file from outside it. The MCP server has no deploy tool, but that is a property of the server, not of the key: an assistant that can also run commands and read its own configuration can use the key directly, so give it a `propose` key.
+
+### Sign-in through OIDC
+
+Optional, one provider. **The provider is trusted with every account whose email it vouches for, the instance admin's included**: whoever can make it issue a token with that verified email gets in, without Warpdock's two-factor code. Use a provider you control or trust, over HTTPS, and one that does not let users claim addresses they do not own. An unverified email neither creates an account nor joins one, and a new account needs a pending invitation.
+
 ### Secrets
 
 - Agent tokens are 32 random bytes, shown once, stored as SHA-256. Removing the host revokes the token within 20 seconds.
 - Alert channel secrets (bot tokens, webhook URLs) are encrypted in the database with a key derived from `WARPDOCK_INTERNAL_KEY`; the dashboard never sends them back. The hub refuses to post alerts to private, loopback or link-local addresses, checked after DNS.
-- Stack files (including `.env`) stay on the host. The dashboard fetches them only for users allowed to deploy, and never stores them.
+- Stack files (including `.env`) stay on the host. The dashboard fetches them only for users allowed to deploy, and never stores them. API keys get them with the values hidden (above).
 - The hub's internal API needs `WARPDOCK_INTERNAL_KEY` and must not be routed through the proxy.
 - Log and shell streams use one-use tickets valid for 30 seconds, and the hub checks the browser's `Origin`.
 - Git stacks use a deploy key the agent makes on the host, one per stack. Only its public half leaves the host; the panel never holds Git credentials, and URLs with credentials are refused. The SSH server's key is trusted on first use and a change stops all fetches. A commit's files are read from Git objects, never checked out, so a repository cannot plant symlinks; they then go through the same plan, policy and guard as any deploy.

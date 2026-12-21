@@ -33,7 +33,7 @@ type outside struct {
 // system folders are never emptied, whatever a policy grants; exact ones may hold data below.
 var (
 	systemTrees = []string{"/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/run", "/sbin", "/sys", "/usr",
-		"/var/run", "/var/lib/docker", "/var/lib/containerd"}
+		"/var/run", "/var/log", "/var/lib/docker", "/var/lib/containerd"}
 	systemExact = []string{"/", "/home", "/media", "/mnt", "/opt", "/root", "/srv", "/tmp", "/var", "/var/lib"}
 )
 
@@ -44,6 +44,8 @@ func (o outside) skip(src string) string {
 	switch {
 	case slices.Contains(systemExact, src) || slices.ContainsFunc(systemTrees, func(d string) bool { return policy.Within(d, src) }):
 		return "it is a system folder"
+	case filepath.Dir(src) == "/home":
+		return "it is someone's home folder; grant a folder inside it"
 	case policy.Overlap(o.stacksDir, src) || policy.Overlap(o.dataDir, src):
 		return "it holds Warpdock's own data or other stacks"
 	case !slices.ContainsFunc(o.allow.Binds, func(a string) bool { return policy.Within(a, src) }):

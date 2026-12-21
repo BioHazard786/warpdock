@@ -28,6 +28,7 @@ import { deployStackFn, planStackFn } from "@/server/functions/stacks";
 
 /** What happened, in the words of the one who did it; an auto-update has nobody behind it. */
 const VERB: Record<string, string> = {
+  api: "deployed a proposed change to",
   deploy: "deployed",
   git: "deployed a commit to",
   hook: "deployed, from a hook,",

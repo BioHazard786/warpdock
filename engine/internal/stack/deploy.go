@@ -107,24 +107,28 @@ type Result struct {
 	ID      string `json:"id"`
 	Outcome string `json:"outcome"` // deployed or rolled-back
 	Reason  string `json:"reason,omitempty"`
+	// SafeReason is Reason with the stack's secrets hidden; RedactDeploy answers with it.
+	SafeReason string `json:"-"`
 }
 
 type journal struct {
-	ID      string            `json:"id"`
-	Stack   string            `json:"stack"`
-	Phase   string            `json:"phase"`
-	Reason  string            `json:"reason,omitempty"`
-	Started time.Time         `json:"started"`
-	Files   map[string]bool   `json:"files"`   // file → existed before (old copy in the snapshot)
-	Images  map[string]string `json:"images"`  // service → image ID it ran before
-	Digests map[string]string `json:"digests"` // service → repo@sha256 of that image, to pull it again
-	Mounts  []Mount           `json:"mounts"`
-	Stop    []string          `json:"stop"`
-	Data    bool              `json:"data"` // the data snapshot is complete
-	Gate    []string          `json:"gate"`
-	Kept    []string          `json:"kept"` // the stack's other files, copied for the history only
+	ID     string `json:"id"`
+	Stack  string `json:"stack"`
+	Phase  string `json:"phase"`
+	Reason string `json:"reason,omitempty"`
+	// SafeReason is Reason with the stack's secrets hidden, for API keys.
+	SafeReason string            `json:"safeReason,omitempty"`
+	Started    time.Time         `json:"started"`
+	Files      map[string]bool   `json:"files"`   // file → existed before (old copy in the snapshot)
+	Images     map[string]string `json:"images"`  // service → image ID it ran before
+	Digests    map[string]string `json:"digests"` // service → repo@sha256 of that image, to pull it again
+	Mounts     []Mount           `json:"mounts"`
+	Stop       []string          `json:"stop"`
+	Data       bool              `json:"data"` // the data snapshot is complete
+	Gate       []string          `json:"gate"`
+	Kept       []string          `json:"kept"` // the stack's other files, copied for the history only
 
-	Trigger string            `json:"trigger"`          // deploy, restore, update, git or hook
+	Trigger string            `json:"trigger"`          // deploy, restore, update, git, hook or api
 	Undid   string            `json:"undid,omitempty"`  // a restore: the deploy it undid
 	Pulled  map[string]string `json:"pulled,omitempty"` // an update: service → digest
 
@@ -156,6 +160,15 @@ type state struct {
 	cur, next  *types.Project // cur is nil for a stack without files yet
 	containers []container.Summary
 	orig       types.Services // a restore: the services before their images were pinned
+	offline    bool           // planning for an API key: ask no registry about an image
+}
+
+// offline answers Compose's "does this image exist?" without asking the registry: a key's files
+// could name an image after a secret.
+type offline struct{ client.APIClient }
+
+func (offline) DistributionInspect(context.Context, string, client.DistributionInspectOptions) (client.DistributionInspectResult, error) {
+	return client.DistributionInspectResult{}, nil
 }
 
 func (m *Manager) open(ctx context.Context, stack string, proposed map[string][]byte) (*state, error) {
@@ -211,15 +224,16 @@ func (m *Manager) Plan(ctx context.Context, stack string, proposed map[string][]
 	if err := m.gitOwned(stack, proposed); err != nil {
 		return nil, err
 	}
-	return m.planFiles(ctx, stack, proposed)
+	return m.planFiles(ctx, stack, proposed, false)
 }
 
-func (m *Manager) planFiles(ctx context.Context, stack string, proposed map[string][]byte) (*Plan, error) {
+func (m *Manager) planFiles(ctx context.Context, stack string, proposed map[string][]byte, offline bool) (*Plan, error) {
 	st, err := m.open(ctx, stack, proposed)
 	if err != nil {
 		return nil, err
 	}
 	defer st.c.Close()
+	st.offline = offline
 	return m.plan(ctx, stack, st, proposed == nil, nil)
 }
 
@@ -303,7 +317,11 @@ func (m *Manager) plan(ctx context.Context, stack string, st *state, drift bool,
 			return nil, err
 		}
 	}
-	pc, err := newPlanClient(st.c, st.cli, m.Guard.Check(stack))
+	var docker client.APIClient = st.c
+	if st.offline {
+		docker = offline{st.c}
+	}
+	pc, err := newPlanClient(docker, st.cli, m.Guard.Check(stack))
 	if err != nil {
 		return nil, err
 	}
@@ -446,7 +464,7 @@ func (m *Manager) Deploy(ctx context.Context, stack string, proposed map[string]
 		}
 		trigger, opts.Update = prop.Source, prop.Pulled
 	}
-	if trigger == "deploy" && proposed != nil {
+	if (trigger == "deploy" || trigger == "api") && proposed != nil {
 		if err := m.gitOwned(stack, proposed); err != nil {
 			return nil, err
 		}
@@ -792,7 +810,8 @@ func lastProbe(h *container.Health) string {
 }
 
 func (m *Manager) rollback(ctx context.Context, j *journal, reason string) (*Result, error) {
-	j.Reason = reason
+	// While the failed version's files are still here to say what its secrets were.
+	j.Reason, j.SafeReason = reason, m.safeReason(j.Stack, reason)
 	if err := m.step(j, phaseRollback); errors.Is(err, errCrash) {
 		return nil, err
 	} else if err != nil { // the previous phase is still journaled, and recovers the same way
@@ -811,7 +830,7 @@ func (m *Manager) rollback(ctx context.Context, j *journal, reason string) (*Res
 	}
 	j.prog.Printf("Rolled back: the previous version is running again.")
 	m.finish(j, "rolled-back")
-	return &Result{ID: j.ID, Outcome: "rolled-back", Reason: reason}, nil
+	return &Result{ID: j.ID, Outcome: "rolled-back", Reason: reason, SafeReason: j.SafeReason}, nil
 }
 
 // undo puts files, images and (when snapshotted) data back. It is safe to repeat.

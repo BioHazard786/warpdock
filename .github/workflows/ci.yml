@@ -43,3 +43,4 @@ jobs:
       - run: docker build --target web .
       - run: docker build --target hub .
       - run: docker build --target agent .
+      - run: docker build --target cli .
